@@ -1,0 +1,27 @@
+#!/bin/bash
+# Measure what the baseline solves.   work-log sample: add one line to the log.   work-log report: summary.
+log="${XDG_STATE_HOME:-$HOME/.local/state}/batchli-baseline/log.tsv"
+root="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/work.slice"
+value() { awk -v k="$2" '$1 == k {print $2}' "$1" 2>/dev/null; }
+case "$1" in
+  sample)
+    mkdir -p "$(dirname "$log")"
+    [ -s "$log" ] || printf 'time\tload\tmemory_free\tstall_percent\twork_memory\toom_kills\tidle_cores\n' > "$log"
+    idle=$(vmstat 1 2 | tail -1 | awk -v n="$(nproc)" '{printf "%.1f", $15 * n / 100}')
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$(cut -d' ' -f1 /proc/loadavg)" \
+      "$(awk '/^MemAvailable/ {printf "%.0f", $2 * 1024}' /proc/meminfo)" \
+      "$(awk '/^full/ {sub("avg60=", "", $3); print $3}' /proc/pressure/memory)" \
+      "$(cat "$root/memory.current" 2>/dev/null || echo 0)" \
+      "$(value "$root/memory.events" oom_kill | grep . || echo 0)" "$idle" >> "$log" ;;
+  report)
+    echo "Starts of the computer:"; journalctl --list-boots --no-pager | tail -5
+    echo "Memory kills by the kernel, last 30 days:"
+    journalctl -k --since -30d --no-pager 2>/dev/null | grep -c 'Killed process'
+    echo "Groups killed by systemd-oomd, last 30 days:"
+    journalctl -u systemd-oomd --since -30d --no-pager 2>/dev/null | grep -c ' Killed '
+    [ -s "$log" ] && awk -F'\t' 'NR > 1 {n++; if ($2 > l) l = $2; if (!m || $3 < m) m = $3; if ($4 > s) s = $4; i += $7}
+      END {printf "Samples: %d  highest load: %s  least free memory: %.3g bytes  " \
+           "worst stall: %s %%  mean idle cores: %.1f\n",
+           n, l, m, s, i / n}' "$log" ;;
+  *) echo "usage: work-log sample|report" >&2; exit 2 ;;
+esac

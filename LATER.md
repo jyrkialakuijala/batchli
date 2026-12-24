@@ -1,7 +1,7 @@
 # Later: Macs and borrowed computers
 
 This extends section 9 of [DESIGN.md](DESIGN.md). It is kept apart because nothing in the first three stages depends on
-it. The native way also changes rules in `batch-core`: without hard caps, admission needs wider margins, and "killed
+it. The native way also changes rules in `batchli-core`: without hard caps, admission needs wider margins, and "killed
 for measured memory" becomes a cause of its own. Order: Linux in a virtual machine on a Mac, then loans, then native
 macOS for GPU work.
 
@@ -13,7 +13,7 @@ macOS has no equivalent of the kernel limits this design relies on. There are th
 |---|---|---|
 | Linux installed directly | Intel models | Full |
 | Linux in a virtual machine of fixed memory size | Processor work on Apple silicon | Full inside it, and its size is a hard cap |
-| `batchd` running natively on macOS | GPU work on Apple silicon | Weaker: memory is measured and offenders are killed, with no hard cap |
+| `batchlid` running natively on macOS | GPU work on Apple silicon | Weaker: memory is measured and offenders are killed, with no hard cap |
 
 - The native way is needed because programs that use Apple's GPU interface (Metal) run on macOS itself. They must be
   written for it: a CUDA program does not run there.
@@ -26,7 +26,7 @@ macOS has no equivalent of the kernel limits this design relies on. There are th
 ## 2. Borrowing a computer from a local AI model
 
 A large helper may normally serve a local AI model. While the model runs, that computer takes **no jobs at all**. For a
-big job that fits nowhere else, Batch may borrow the whole computer:
+big job that fits nowhere else, Batchli may borrow the whole computer:
 
 1. Wait until the model has been idle for `idle_time` without a break, initially 180 s. Check once more, then stop it. A
    model that is answering is never interrupted.
@@ -50,7 +50,7 @@ between_loans_min = 14400 # seconds
 - **A busy model wins.** The big job stays in the queue, and `list` and `wait` say that it is waiting for the model to
   become idle. Only a human can force the loan.
 - **A small gap remains.** A request that arrives just as the model stops will fail, so clients must be able to retry.
-- **Batch does not manage the model.** It only runs these commands, so it remains a manager of work that ends.
+- **Batchli does not manage the model.** It only runs these commands, so it remains a manager of work that ends.
 - **The model always comes back.** The helper itself records the loan on disk and restores the model after a failure, a
   reboot or the end of the loan, without waiting for the main computer.
 - **A lost connection does not end a loan.** The helper keeps the end time and enforces it on its own clock. The job
@@ -62,7 +62,7 @@ between_loans_min = 14400 # seconds
   limit, a job that can save a checkpoint does so and continues in a later loan; any other is stopped.
 - **Agents that use the local model do not submit computations.** Agents that use a cloud model do. The agent that waits
   for a big job therefore never loses its own model to that job. This is a convention: agents on the local model are
-  simply not told about `batch`, and heavy commands they start anyway are contained (DESIGN.md, 5.4).
+  simply not told about `batchli`, and heavy commands they start anyway are contained (DESIGN.md, 5.4).
 - **Agents on the local model pause during a loan.** Their sessions stay, and they continue when the model is back.
 - **Jobs do not call the local model.** If that is ever wanted, they must be able to declare it, so that a loan and such
   a job never overlap.

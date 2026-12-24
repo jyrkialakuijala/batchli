@@ -1,20 +1,22 @@
-# Batch
+# Batchli
 
-Batch will run the computations of people and AI agents on one Linux workstation and a few helper computers, without
+Batchli will run the computations of people and AI agents on one Linux workstation and a few helper computers, without
 letting them take the workstation down.
 
-> **Status: design only.** There is no code yet, and nothing to install. The commands below show how it is meant to
-> work. The name may change, because `batch` is already a command on many Linux systems.
+> **Status: design only.** The program does not exist yet, and the commands below show how it is meant to work. What
+> can be used today is [baseline/](baseline/README.md): protection with stock systemd settings and two small scripts.
+
+The name follows Brotli, Zopfli, Guetzli, Butteraugli and Jpegli: the Swiss German ending makes it "a little batch".
 
 ## The idea
 
 An experiment is an ordinary program that handles one item and exits:
 
 ```
-batch map --items items.txt -- ./generate --seed {}
+batchli map --items items.txt -- ./generate --seed {}
 ```
 
-Batch runs as many items at once as the computers can carry, and collects the results in one table. The program needs
+Batchli runs as many items at once as the computers can carry, and collects the results in one table. The program needs
 no library, and still runs by hand.
 
 - **The computer survives.** Every job has a memory cap enforced by the kernel, and all caps together fit in memory.
@@ -27,12 +29,12 @@ no library, and still runs by hand.
 ## A typical session, as planned
 
 ```
-batch map --items items.txt -- ./generate --seed {}   # start an experiment
-batch wait generate --done 50                         # return when 50 items are finished
-batch peek generate                                   # look at the results so far
-batch update --rerun generate target/release/generate # compare a new version on the same items
-batch stop generate --reason "no longer relevant"     # stop, and keep the results
-batch resume generate                                 # continue after all
+batchli map --items items.txt -- ./generate --seed {}   # start an experiment
+batchli wait generate --done 50                         # return when 50 items are finished
+batchli peek generate                                   # look at the results so far
+batchli update --rerun generate target/release/generate # compare a new version on the same items
+batchli stop generate --reason "no longer relevant"     # stop, and keep the results
+batchli resume generate                                 # continue after all
 ```
 
 ## Documents

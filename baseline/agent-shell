@@ -1,0 +1,43 @@
+#!/bin/bash
+# Run one shell command of an agent in a memory-capped control group of its own, outside the group of the agent.
+# Claude Code calls it as: agent-shell '<command>'   (setting CLAUDE_CODE_SHELL_PREFIX)
+# If no group can be made, the command still runs, with a warning: this baseline must never stop the agents' work.
+
+PRECIOUS="" COMMAND_MEMORY_MAX=20G THREADS=8 SLICE=work
+conf="${BATCHLI_BASELINE_CONF:-$HOME/.config/batchli-baseline/work.conf}"
+[ -r "$conf" ] && . "$conf"
+
+group=$(cut -d: -f3- /proc/self/cgroup)
+case "$group" in */"$SLICE".slice/*) exec bash -c "$1" ;; esac      # already inside: do not nest
+
+kind=other
+IFS=: read -ra directories <<<"$PRECIOUS"
+for directory in "${directories[@]}"; do
+  [ -n "$directory" ] && case "$PWD/" in "${directory%/}"/*) kind=precious ;; esac
+done
+
+run=(systemd-run --user --scope --quiet --collect --slice="$SLICE-$kind.slice")
+if ! "${run[@]}" true 2>/dev/null; then
+  echo "agent-shell: no control group available, running WITHOUT a memory cap" >&2
+  exec bash -c "$1"
+fi
+[ "$kind" = precious ] && exec "${run[@]}" -p OOMPolicy=continue bash -c "$1"
+
+# Other projects: suggest few threads, be the kernel's first victim, and explain a kill to the agent.
+: "${OMP_NUM_THREADS:=$THREADS}" "${RAYON_NUM_THREADS:=$THREADS}" "${CARGO_BUILD_JOBS:=$THREADS}"
+export OMP_NUM_THREADS RAYON_NUM_THREADS CARGO_BUILD_JOBS
+kills() {
+  local n
+  n=$(awk '$1 == "oom_kill" {print $2}' \
+    "/sys/fs/cgroup${group%%/app.slice/*}/$SLICE.slice/$SLICE-other.slice/memory.events" 2>/dev/null)
+  echo "${n:-0}"
+}
+before=$(kills)
+"${run[@]}" -p MemoryMax="$COMMAND_MEMORY_MAX" -p MemorySwapMax=0 -p OOMPolicy=stop \
+  bash -c 'echo 500 > /proc/self/oom_score_adj; exec bash -c "$1"' bash "$1"
+code=$?
+if [ "$code" -ge 128 ] && [ "$(kills)" -gt "$before" ]; then
+  echo "agent-shell: killed for memory. The cap is $COMMAND_MEMORY_MAX for one command, and all commands of these" \
+       "projects share one more cap. Use less memory or fewer parallel processes; repeating it unchanged will fail." >&2
+fi
+exit "$code"

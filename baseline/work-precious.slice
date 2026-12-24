@@ -1,0 +1,6 @@
+# Commands started inside the directories listed as PRECIOUS in work.conf.
+[Unit]
+Description=Work of the most precious projects
+
+[Slice]
+CPUWeight=900

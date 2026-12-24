@@ -1,0 +1,9 @@
+# Everything else that agents start. When it needs more than this, one of its own commands is killed.
+[Unit]
+Description=Work of all other projects
+
+[Slice]
+CPUWeight=100
+MemoryMax=30G
+MemorySwapMax=0
+TasksMax=8192

@@ -1,0 +1,11 @@
+# All work that agents start: shell commands, builds, experiments.
+# The cap leaves the rest of the memory to the desktop and to the agents themselves.
+[Unit]
+Description=Work started by agents
+
+[Slice]
+# For a computer with 121 GiB. systemd counts G as GiB.
+MemoryMax=100G
+# Desktop and agents have the default weight of 100, so they win when cores are scarce.
+CPUWeight=50
+TasksMax=16384

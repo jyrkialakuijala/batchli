@@ -1,5 +1,8 @@
 # Disposition of the second review of 2026-12-24
 
+The project was called Batch at the time of this review. It is now Batchli, and its commands and
+files are named after it.
+
 30 expert viewpoints, 20 of them generated from the complete INTRODUCTION.md, reviewed the documents of commit
 `5132446` with the tool Lenses. One language model played all of them and also checked the findings. They reported 103
 findings, merged into 60 problems. The meaning of **fixed**, **refuted** and **banked** is as in the

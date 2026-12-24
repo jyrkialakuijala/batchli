@@ -1,0 +1,6 @@
+[Unit]
+Description=Log the state of the computer once
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/work-log sample

@@ -1,0 +1,10 @@
+[Unit]
+Description=Log the state of the computer every 60 s
+
+[Timer]
+OnActiveSec=60
+OnUnitActiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

@@ -4,19 +4,19 @@ You leave a few AI agents working overnight. Each starts some experiments, and e
 every core of the computer. By midnight, twenty programs have become seven hundred threads. Memory runs out, the
 desktop crashes, and the agents go down with it, along with everything they had worked out.
 
-No single program did anything unusual. Nobody was looking after the whole. **Batch looks after the whole.**
+No single program did anything unusual. Nobody was looking after the whole. **Batchli looks after the whole.**
 It is a small service for one Linux computer and a few helpers. People and agents hand it their work, and it decides
 what runs, when, where, and with how many cores and how much memory.
 
 ## An experiment is just a program
 
 ```
-batch map --items items.txt -- ./generate --seed {}
+batchli map --items items.txt -- ./generate --seed {}
 ```
 
-`generate` handles one item and exits. It needs no library, and it still runs by hand. Batch does the rest: it runs as
+`generate` handles one item and exits. It needs no library, and it still runs by hand. Batchli does the rest: it runs as
 many items at once as the machine can carry, skips the finished ones after a reboot, retries those that needed more
-memory, and collects the results in one table. To report a result, the program prints a line: `@batch score=0.913`.
+memory, and collects the results in one table. To report a result, the program prints a line: `@batchli score=0.913`.
 
 ## A job can fail, but it fails alone
 
@@ -27,8 +27,8 @@ person at the keyboard. Work that fits on a helper goes there first, which leave
 ## The newest question comes first
 
 Most schedulers try to finish everything. But when you have a better idea, yesterday's experiment matters less, so
-Batch lets old work fade and starts on the new. Stopping early need not waste the work: items run in shuffled order, the
-same for every version of a program, so two versions can be compared on the items both have finished. An agent can
+Batchli lets old work fade and starts on the new. Stopping early need not waste the work: items run in shuffled order,
+the same for every version of a program, so two versions can be compared on the items both have finished. An agent can
 peek at the results so far, and stop an experiment that has nothing new to tell.
 
 You decide which project is most precious and give it, say, 90 % of the machine. Small jobs of others fill the gaps.
@@ -41,15 +41,15 @@ you decide. When you kill a job, its agent is told why, so that it does not simp
 
 ## Seven things that make it work in practice
 
-1. **Work outlives the desktop.** Batch runs in the background from boot, and its queue survives crashes and reboots.
+1. **Work outlives the desktop.** Batchli runs in the background from boot, and its queue survives crashes and reboots.
 2. **Unsubmitted work is contained.** Heavy commands that agents start on their own share one capped space.
 3. **Agents wait cheaply.** One call waits, then returns a short digest, so no tokens are spent on polling and logs.
-4. **It learns.** Batch remembers how much memory and time each program needs, so nobody has to declare it.
-5. **Queued work stays current.** `batch update` gives a new binary to all work that has not started yet.
+4. **It learns.** Batchli remembers how much memory and time each program needs, so nobody has to declare it.
+5. **Queued work stays current.** `batchli update` gives a new binary to all work that has not started yet.
 6. **Long computations can resume.** A program that saves checkpoints is simply run again, and continues from the last.
 7. **Jobs can breathe.** Willing programs adjust their threads and caches as they run, and use more cores at night.
 
-## What Batch is not
+## What Batchli is not
 
 - **Not a cluster manager.** It serves one main computer and a few helpers, small or large, not a data centre.
 - **Not a workflow engine.** Jobs do not depend on each other. If one step needs another, a script or an agent waits.
@@ -72,7 +72,7 @@ and lowering it carelessly kills a job that was about to obey. This asymmetry sh
 ### A safe machine and a full machine are different goals
 
 If the caps of all jobs must fit in memory together, the computer survives. But most jobs rarely reach their
-caps, so memory stands idle. Tighter caps use the machine better and kill more jobs. Batch chooses safety first, then
+caps, so memory stands idle. Tighter caps use the machine better and kill more jobs. Batchli chooses safety first, then
 earns efficiency by learning what each program really needs.
 
 ### The future is hard to predict
@@ -96,7 +96,7 @@ graphics job at a time, and with a trial item on every new helper.
 ### Early answers can mislead
 
 Quick items finish first, so early results favour whatever is quick. Looking again and again until one version seems
-better will sooner or later crown a false winner. Batch can show partial results within minutes, but it must also show
+better will sooner or later crown a false winner. Batchli can show partial results within minutes, but it must also show
 what is missing from them.
 
 ### Fresh work must not mean unfinished work
@@ -117,7 +117,7 @@ message says. Every reply must be short, exact and clear about what to do next.
 ### Simplicity erodes
 
 Each feature here is reasonable, and together they could bury the experiment under rules. Our test is strict: an
-existing program must run under Batch unchanged, and must still run without it. A feature that breaks this is wrong.
+existing program must run under Batchli unchanged, and must still run without it. A feature that breaks this is wrong.
 
 ### Proving that it works
 

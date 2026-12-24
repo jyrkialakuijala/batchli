@@ -1,5 +1,8 @@
 # Disposition of the review of 2026-12-24
 
+The project was called Batch at the time of this review. It is now Batchli, and its commands and
+files are named after it.
+
 25 expert viewpoints, all played by one language model, reviewed the documents of commit `9278517` with the tool
 Lenses. They reported 92 findings, merged into 57 problems. Each id appears exactly once below:
 
