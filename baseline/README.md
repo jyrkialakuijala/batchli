@@ -10,6 +10,7 @@ It shows how much is solved without Batchli, and Batchli has to do better (secti
 | `agent-shell` | Runs each shell command of an agent in a group of its own, and explains a memory kill |
 | `work.conf` | Which directories are precious, and the cap of a single command |
 | `agent-tabs.conf` | Asks `systemd-oomd` to spare terminal tabs |
+| `test-agent-shell` | Checks that `agent-shell` changes nothing about a command |
 | `work-log`, `work-log.service`, `work-log.timer` | A line of measurements every 60 s, and a summary |
 
 The numbers suit a computer with 121 GiB of memory. Change them in the files before installing.
@@ -28,7 +29,8 @@ systemctl --user enable --now work-log.timer
 # Then set PRECIOUS in ~/.config/batchli-baseline/work.conf
 ```
 
-For Claude Code, add this to `~/.claude/settings.json`, with the full path. It applies to new sessions:
+For Claude Code, add this to `~/.claude/settings.json`, with the full path. Sessions that are already
+running may pick it up at once, so run `./test-agent-shell` first:
 
 ```json
 { "env": { "CLAUDE_CODE_SHELL_PREFIX": "/home/YOU/.local/bin/agent-shell" } }
@@ -56,6 +58,7 @@ systemctl --user daemon-reload
 - No queue: commands that fit under the caps all run at once, so many of them can still be slow together.
 - Only Claude Code is covered. Commands of other agents run as before.
 - No limit on graphics memory, disk space or disk speed.
-- Work handed to another process, such as a running `screen` or a container engine, escapes.
+- Work handed to another process, such as a running `screen`, a container engine or `systemd-run`, escapes. Give such
+  jobs a cap of their own (`-p MemoryMax=`), or add `--slice=work-precious.slice` or `--slice=work-other.slice`.
 - Files in `/tmp` are held in memory on some systems, and stay after a command has ended.
 - If no control group can be made, the command runs without a cap, with a warning.

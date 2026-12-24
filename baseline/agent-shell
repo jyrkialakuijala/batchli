@@ -16,7 +16,8 @@ for directory in "${directories[@]}"; do
   [ -n "$directory" ] && case "$PWD/" in "${directory%/}"/*) kind=precious ;; esac
 done
 
-run=(systemd-run --user --scope --quiet --collect --slice="$SLICE-$kind.slice")
+# Without --expand-environment=no, systemd-run itself replaces $variables in the command, which corrupts it.
+run=(systemd-run --user --scope --quiet --collect --expand-environment=no --slice="$SLICE-$kind.slice")
 if ! "${run[@]}" true 2>/dev/null; then
   echo "agent-shell: no control group available, running WITHOUT a memory cap" >&2
   exec bash -c "$1"
