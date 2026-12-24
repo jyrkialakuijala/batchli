@@ -11,7 +11,7 @@ what runs, when, where, and with how many cores and how much memory.
 ## An experiment is just a program
 
 ```
-batchli map --items items.txt -- ./generate --seed {}
+batchli run --name generate ./generate --seed {} :::: items.txt
 ```
 
 `generate` handles one item and exits. It needs no library, and it still runs by hand. Batchli does the rest: it runs as
@@ -126,5 +126,5 @@ in simulation as well, through thousands of imagined days of bursts, crashes and
 
 ## Status
 
-This is a design, and there is no code yet. [DESIGN.md](DESIGN.md) describes how it will work and which questions are
+The first code exists, but it is not ready for use. [DESIGN.md](DESIGN.md) describes how it will work and which questions are
 still open. The licence is Apache 2.0.

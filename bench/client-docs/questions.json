@@ -1,0 +1,15 @@
+{
+ "q_client_dies": "Your tool call that ran 'batchli run ./train' was ended by a time limit. Does ./train keep running? Answer yes or no.",
+ "q_repeat": "While 'batchli run ./train' is still running, you type exactly the same command again. Does a second ./train start? Answer yes or no.",
+ "q_twice": "Can the same item of one run be executed more than once, without you asking for it? Answer yes or no.",
+ "q_shared_file": "Is it safe for your program to append its result to one common file, results.csv, for all items? Answer yes or no.",
+ "q_memory": "You do not know how much memory ./generate needs. Should you estimate it and pass it as an option? Answer yes or no.",
+ "q_oom": "An item is killed because it used too much memory. Do you have to submit it again yourself? Answer yes or no.",
+ "q_single_retry": "The computer crashes while a single command without any options runs. Is that command started again by itself? Answer yes or no.",
+ "q_order": "20 of 100 items are finished. Are they the first 20 lines of the item file? Answer yes or no.",
+ "q_nested": "May ./generate itself call 'batchli run' to start helper work? Answer yes or no.",
+ "q_human_kill": "'batchli wait' says that a human killed your run. Should you submit it again with a smaller size? Answer yes or no.",
+ "q_failed_output": "Your program copied a file to its output directory and then exited with code 1. Is the file kept as a result? Answer yes or no.",
+ "q_unit": "How many seconds does '--timeout 90' mean? Answer with a number only.",
+ "q_update": "After 'batchli update sweep7 --program ./generate', are the items that had already finished computed again? Answer yes or no."
+}

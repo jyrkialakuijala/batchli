@@ -1,0 +1,22 @@
+[package]
+name = "batchli"
+description = "A small batch system for one Linux workstation, for people and AI agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "batchli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "batchli"
+path = "src/main_client.rs"
+
+[[bin]]
+name = "batchlid"
+path = "src/main_service.rs"
+
+[dependencies]
+batchli-core = { path = "../batchli-core" }
+libc = "0.2"

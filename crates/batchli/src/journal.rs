@@ -1,0 +1,257 @@
+//! The append-only journal: the only truth about the queue. Each line starts with a hash of the rest.
+
+use crate::files::{at, sync_folder};
+use batchli_core::event::Event;
+use batchli_core::hash::hash64;
+use batchli_core::message::Message;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+
+pub struct Journal {
+    file: File,
+    path: PathBuf,
+    /// Bytes that are complete and on disk.
+    length: u64,
+    /// Set when a failed write could not be undone. Then nothing more may be written.
+    broken: bool,
+    /// Space that is given up when the disk is full, so that ends and stops can still be recorded.
+    reserve: PathBuf,
+    /// What was wrong when it was opened.
+    pub notice: Option<String>,
+    #[cfg(test)]
+    failing: bool,
+}
+
+/// Room for the ends of tens of thousands of jobs.
+const RESERVE: i64 = 16 << 20;
+
+fn is_full(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+}
+
+/// Try once more after giving up the reserve, if the disk is full.
+fn with_reserve(reserve: &Path, mut write: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    match write() {
+        Err(e) if is_full(&e) && std::fs::remove_file(reserve).is_ok() => write(),
+        other => other,
+    }
+}
+
+fn line(event: &Event) -> String {
+    let text = event.encode().encode_line();
+    format!("{:016x}\t{text}\n", hash64(text.as_bytes()))
+}
+
+fn read_line(line: &str) -> Result<Event, String> {
+    let (hash, text) = line.split_once('\t').ok_or("no hash")?;
+    if hash != format!("{:016x}", hash64(text.as_bytes())) {
+        return Err("the hash does not match".into());
+    }
+    Event::decode(&Message::decode_line(text)?)
+}
+
+impl Journal {
+    /// Read all events. A last line that was cut off by a power failure is removed: its event was never acted upon.
+    /// Damage anywhere else is an error, because later events depend on it.
+    pub fn open(path: &Path) -> Result<(Journal, Vec<Event>), String> {
+        let mut file = at(path, OpenOptions::new().read(true).append(true).create(true).open(path))?;
+        if let Some(folder) = path.parent() {
+            sync_folder(folder)?;
+        }
+        let mut bytes = Vec::new();
+        at(path, file.read_to_end(&mut bytes))?;
+        let (mut events, mut good, mut number) = (Vec::new(), 0usize, 0usize);
+        while good < bytes.len() {
+            number += 1;
+            let end = bytes[good..].iter().position(|&b| b == b'\n').map(|i| good + i);
+            let event = match end {
+                None => Err("the line is not complete".to_string()),
+                Some(end) => std::str::from_utf8(&bytes[good..end]).map_err(|e| e.to_string()).and_then(read_line),
+            };
+            match (event, end) {
+                (Ok(event), Some(end)) => {
+                    events.push(event);
+                    good = end + 1;
+                }
+                (Err(e), Some(end)) if end + 1 < bytes.len() => {
+                    return Err(format!("{} is damaged in line {number}: {e}", path.display()));
+                }
+                _ => break,
+            }
+        }
+        let mut notice = None;
+        if good < bytes.len() {
+            // Usually a power failure during the last write. Kept, because it could also be a damaged disk.
+            let removed = path.with_extension("removed");
+            let mut copy = at(&removed, OpenOptions::new().create(true).append(true).open(&removed))?;
+            at(&removed, copy.write_all(&bytes[good..]))?;
+            let size = bytes.len() - good;
+            notice = Some(format!("the last {size} bytes of the journal were not valid. They are now in {}", removed.display()));
+            at(path, file.set_len(good as u64).and_then(|()| file.sync_all()))?;
+        }
+        let reserve = path.with_extension("reserve");
+        Ok((Journal { file, path: path.to_path_buf(), length: good as u64, broken: false, reserve, notice, #[cfg(test)] failing: false }, events))
+    }
+
+    #[cfg(test)]
+    pub fn fail(&mut self, failing: bool) {
+        self.failing = failing;
+    }
+
+    /// Set space aside for a full disk. Called when there is plenty.
+    pub fn set_aside(&self) -> Result<(), String> {
+        if self.reserve.exists() {
+            return Ok(());
+        }
+        let file = at(&self.reserve, File::create(&self.reserve))?;
+        // SAFETY: the descriptor is open while `file` lives.
+        match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, RESERVE) } {
+            0 => Ok(()),
+            code => {
+                let _ = std::fs::remove_file(&self.reserve);
+                at(&self.reserve, Err(std::io::Error::from_raw_os_error(code)))
+            }
+        }
+    }
+
+    /// Append events and return when they are on disk. After an error nothing of them remains.
+    pub fn append(&mut self, events: &[Event]) -> Result<(), String> {
+        #[cfg(test)]
+        if self.failing {
+            return Err("no space left (test)".into());
+        }
+        if self.broken {
+            return Err(format!("{} could not be repaired after a failed write", self.path.display()));
+        }
+        if events.is_empty() {
+            return Ok(());
+        }
+        let text: String = events.iter().map(line).collect();
+        let (file, length) = (&mut self.file, self.length);
+        let mut first = true;
+        let written = with_reserve(&self.reserve, || {
+            if !std::mem::take(&mut first) {
+                // Remove what the first try left.
+                file.set_len(length)?;
+            }
+            file.write_all(text.as_bytes())?;
+            file.sync_data()
+        });
+        if let Err(e) = written {
+            let undone = self.file.set_len(self.length).and_then(|()| self.file.sync_data());
+            self.broken = undone.is_err();
+            let _ = self.file.seek(SeekFrom::End(0));
+            return Err(format!("{}: {e}", self.path.display()));
+        }
+        self.length += text.len() as u64;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::testing::Folder;
+
+    fn events(n: u64) -> Vec<Event> {
+        (1..=n).map(|run| Event::Retried { run, by: "human".into(), time: run as f64 + 0.25 }).collect()
+    }
+
+    #[test]
+    fn what_was_written_is_read() {
+        let f = Folder::new();
+        let path = f.0.join("j");
+        let (mut j, old) = Journal::open(&path).unwrap();
+        assert!(old.is_empty());
+        j.append(&events(2)).unwrap();
+        j.append(&[]).unwrap();
+        j.append(&events(1)).unwrap();
+        let (_, got) = Journal::open(&path).unwrap();
+        assert_eq!(got, [events(2), events(1)].concat());
+    }
+
+    #[test]
+    fn a_power_failure_at_any_byte_loses_only_the_last_event() {
+        let f = Folder::new();
+        let path = f.0.join("j");
+        Journal::open(&path).unwrap().0.append(&events(3)).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        let ends: Vec<usize> = whole.iter().enumerate().filter(|(_, &b)| b == b'\n').map(|(i, _)| i + 1).collect();
+        for cut in 0..=whole.len() {
+            std::fs::write(&path, &whole[..cut]).unwrap();
+            let (mut j, got) = Journal::open(&path).unwrap();
+            let complete = ends.iter().filter(|&&e| e <= cut).count();
+            assert_eq!(got, events(3)[..complete], "cut at {cut}");
+            // The journal can be continued afterwards.
+            j.append(&events(1)).unwrap();
+            assert_eq!(Journal::open(&path).unwrap().1.len(), complete + 1);
+        }
+    }
+
+    #[test]
+    fn a_damaged_last_line_is_removed() {
+        let f = Folder::new();
+        let path = f.0.join("j");
+        Journal::open(&path).unwrap().0.append(&events(2)).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let n = bytes.len();
+        bytes[n - 3] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let (j, got) = Journal::open(&path).unwrap();
+        assert_eq!(got, events(1));
+        assert!(j.notice.unwrap().contains("removed"));
+        let line = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+        assert_eq!(std::fs::read(f.0.join("j.removed")).unwrap(), bytes[line..], "nothing is thrown away");
+        assert!(Journal::open(&path).unwrap().0.notice.is_none());
+    }
+
+    #[test]
+    fn the_reserve_is_used_only_when_the_disk_is_full() {
+        let f = Folder::new();
+        let (j, _) = Journal::open(&f.0.join("j")).unwrap();
+        j.set_aside().unwrap();
+        j.set_aside().unwrap();
+        assert_eq!(std::fs::metadata(&j.reserve).unwrap().len(), RESERVE as u64);
+        let full = |code| Err(std::io::Error::from_raw_os_error(code));
+        assert!(with_reserve(&j.reserve, || full(libc::EIO)).is_err());
+        assert!(j.reserve.exists());
+        // A disk that is full as long as the reserve exists.
+        let mut tries = 0;
+        let write = || {
+            tries += 1;
+            if j.reserve.exists() { full(libc::ENOSPC) } else { Ok(()) }
+        };
+        with_reserve(&j.reserve, write).unwrap();
+        assert_eq!(tries, 2);
+        assert!(with_reserve(&j.reserve, || full(libc::ENOSPC)).is_err(), "it can be given up only once");
+    }
+
+    #[test]
+    fn damage_in_the_middle_is_an_error_and_changes_nothing() {
+        let f = Folder::new();
+        let path = f.0.join("j");
+        Journal::open(&path).unwrap().0.append(&events(3)).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[20] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let e = Journal::open(&path).err().unwrap();
+        assert!(e.contains("line 1"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_failed_write_is_reported() {
+        // Every write to /dev/full fails as on a full disk.
+        let file = OpenOptions::new().append(true).open("/dev/full").unwrap();
+        let f = Folder::new();
+        let reserve = f.0.join("reserve");
+        std::fs::write(&reserve, "x").unwrap();
+        let mut j = Journal { file, path: "/dev/full".into(), length: 0, broken: false, reserve: reserve.clone(), notice: None, failing: false };
+        assert!(j.append(&events(1)).is_err());
+        assert!(!reserve.exists(), "the reserve was given up");
+        assert_eq!(j.length, 0);
+        assert!(j.append(&events(1)).is_err());
+    }
+}

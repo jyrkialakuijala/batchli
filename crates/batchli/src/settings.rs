@@ -1,0 +1,106 @@
+//! The settings file: `key=value` lines. A missing file means values that suit the computer.
+
+use batchli_core::schedule::Config;
+use batchli_core::units::parse_bytes;
+
+/// Apply a settings file to the default values.
+pub fn read(text: &str, mut config: Config) -> Result<Config, String> {
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        set(&mut config, line).map_err(|e| format!("line {}: {e}", i + 1))?;
+    }
+    let sum: f64 = config.shares.iter().map(|s| s.1).sum();
+    if sum > 100.0 {
+        return Err(format!("the shares add up to {sum}, more than 100"));
+    }
+    if config.pool_memory == 0 || config.pool_cpus == 0 {
+        return Err("the pool is empty".into());
+    }
+    config.first_memory = config.first_memory.min(config.pool_memory);
+    config.other_job_memory = config.other_job_memory.min(config.pool_memory);
+    Ok(config)
+}
+
+fn set(config: &mut Config, line: &str) -> Result<(), String> {
+    let (key, value) = line.split_once('=').ok_or("not key=value")?;
+    let (key, value) = (key.trim(), value.trim());
+    let whole = || value.parse::<u32>().map_err(|_| format!("{key}={value} is not a whole number"));
+    match key {
+        "pool_memory" => config.pool_memory = parse_bytes(value)?,
+        "pool_cpus" => config.pool_cpus = whole()?,
+        "gpus" => config.gpus = whole()?,
+        "reserve_memory" => {
+            config.reserve_memory = parse_bytes(value)?;
+            config.danger_memory = config.danger_memory.min(config.reserve_memory / 2);
+        }
+        "reserve_disk" => {
+            config.reserve_disk = parse_bytes(value)?;
+            config.danger_disk = config.reserve_disk / 4;
+        }
+        "log_limit" => config.log_limit = parse_bytes(value)?.max(1 << 20),
+        "first_memory" => config.first_memory = parse_bytes(value)?,
+        "other_job_memory" => config.other_job_memory = parse_bytes(value)?,
+        "share" => {
+            let (share, folder) = value.split_once(' ').ok_or("write share=90 /path/of/the/project")?;
+            let share: f64 = share.parse().map_err(|_| format!("{share:?} is not a share"))?;
+            let folder = folder.trim().trim_end_matches('/');
+            if !(share > 0.0 && share <= 100.0) || !folder.starts_with('/') {
+                return Err("write share=90 /path/of/the/project, with a share of up to 100".into());
+            }
+            config.shares.push((folder.to_string(), share));
+        }
+        _ => return Err(format!("there is no setting {key:?}")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Config {
+        Config::for_computer(100 << 30, 32, 1)
+    }
+
+    #[test]
+    fn an_empty_file_changes_nothing() {
+        let c = read("\n# only a comment\n", base()).unwrap();
+        assert_eq!(format!("{c:?}"), format!("{:?}", base()));
+    }
+
+    #[test]
+    fn settings_are_read() {
+        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\nreserve_disk=1G\nlog_limit=2M";
+        let c = read(text, base()).unwrap();
+        assert_eq!((c.pool_memory, c.pool_cpus, c.gpus, c.reserve_disk), (50 << 30, 20, 0, 1 << 30));
+        assert_eq!((c.danger_disk, c.log_limit), (1 << 28, 2 << 20));
+        assert_eq!(c.shares, [("/a/b".to_string(), 80.0), ("/c d".to_string(), 5.5)]);
+    }
+
+    #[test]
+    fn mistakes_are_told_with_their_line() {
+        for (text, part) in [
+            ("\nnonsense", "line 2"),
+            ("pool_memroy=1G", "pool_memroy"),
+            ("pool_cpus=x", "whole number"),
+            ("share=90", "/path"),
+            ("share=0 /a", "share"),
+            ("share=90 relative", "/path"),
+            ("share=60 /a\nshare=50 /b", "110"),
+            ("pool_cpus=0", "empty"),
+            ("pool_memory=much", "size"),
+        ] {
+            let e = read(text, base()).unwrap_err();
+            assert!(e.contains(part), "{text:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn dependent_limits_stay_consistent() {
+        let c = read("pool_memory=2G\nreserve_memory=1G", base()).unwrap();
+        assert!(c.first_memory <= c.pool_memory && c.other_job_memory <= c.pool_memory && c.danger_memory < c.reserve_memory);
+    }
+}

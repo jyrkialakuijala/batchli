@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Ask fresh agents which batchli command they would type for each task, with or without the client documentation.
+
+    ask.py OUT.jsonl [--doc FILE] [--tasks FILE] [--samples 5] [--models haiku,sonnet,opus]
+
+A model named pi:PROVIDER/MODEL is asked through the Pi agent, one question set at a time, for example a local model.
+The agents see no settings, tools or files of this computer. Existing answers in OUT are kept and not asked again."""
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SYSTEM = "You are a coding agent working in a Linux shell. Answer only with the requested structure."
+INTRO = ("batchli is a small batch system for one Linux workstation shared by several agents. You hand it programs, and "
+         "it queues them and runs as many at once as the computer can carry.\n\n")
+GUESS = ("You have no documentation and cannot look anything up. For each task, write the command you would try first, "
+         "as you would type it. Rely on what feels natural and most likely to work.\n\n")
+WITH_DOC = "This is its documentation:\n\n%s\n\nFor each task, write the command as you would type it.\n\n"
+
+LOCAL = threading.Lock()    # a local model answers one request at a time
+
+
+def ask_pi(model, prompt, tasks):
+    prompt += "\n\nAnswer with one JSON object and nothing else. Its keys are the task names, its values are strings."
+    with LOCAL, tempfile.TemporaryDirectory() as empty:
+        done = subprocess.run(
+            ["pi", "-p", "--no-session", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files",
+             "--no-prompt-templates", "--no-approve", "--thinking", "low", "--model", model, "--system-prompt", SYSTEM],
+            input=prompt, capture_output=True, text=True, cwd=empty, timeout=400)
+    return parse_object(done.stdout, tasks, done.stderr)
+
+
+def parse_object(text, tasks, error=""):
+    found = re.search(r"\{.*\}", text, re.S)
+    if not found:
+        raise RuntimeError("no JSON object: " + (text + error)[-300:])
+    answers = json.loads(found.group())
+    missing = [key for key in tasks if not isinstance(answers.get(key), str)]
+    if missing:
+        raise RuntimeError("no answer for " + ", ".join(missing))
+    return {key: answers[key] for key in tasks}
+
+
+def ask(model, sample, doc, tasks):
+    schema = {"type": "object", "properties": {key: {"type": "string"} for key in tasks}, "required": list(tasks)}
+    prompt = INTRO + (WITH_DOC % doc if doc else GUESS) + "\n".join("%s: %s" % item for item in tasks.items())
+    start = time.time()
+    if model.startswith("pi:"):
+        answers = ask_pi(model[3:], prompt, tasks)
+        return {"model": model, "sample": sample, "models_used": [model], "answers": answers, "cost": 0,
+                "seconds": round(time.time() - start)}
+    with tempfile.TemporaryDirectory() as empty:
+        done = subprocess.run(
+            ["claude", "-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--model", model,
+             "--system-prompt", SYSTEM, "--output-format", "json", "--json-schema", json.dumps(schema)],
+            input=prompt, capture_output=True, text=True, cwd=empty, timeout=400)
+    reply = json.loads(done.stdout)
+    answers = reply.get("structured_output")
+    if not isinstance(answers, dict):
+        raise RuntimeError(str(reply.get("result"))[:300])
+    return {"model": model, "sample": sample, "models_used": list(reply.get("modelUsage", {})), "answers": answers,
+            "cost": reply.get("total_cost_usd", 0), "seconds": round(time.time() - start)}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("out")
+    parser.add_argument("--doc")
+    parser.add_argument("--tasks", default=os.path.join(HERE, "tasks.json"))
+    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--models", default="haiku,sonnet,opus")
+    options = parser.parse_args()
+    tasks = json.load(open(options.tasks))
+    doc = open(options.doc).read() if options.doc else ""
+    have = {(r["model"], r["sample"]) for r in map(json.loads, open(options.out))} if os.path.exists(options.out) else set()
+    todo = [(m, s) for s in range(options.samples) for m in options.models.split(",") if (m, s) not in have]
+    start, cost, failed = time.time(), 0.0, 0
+    with cf.ThreadPoolExecutor(8) as pool, open(options.out, "a") as out:
+        jobs = {pool.submit(ask, m, s, doc, tasks): (m, s) for m, s in todo}
+        for number, job in enumerate(cf.as_completed(jobs), 1):
+            try:
+                row = job.result()
+                cost += row["cost"]
+                out.write(json.dumps(row) + "\n")
+                out.flush()
+            except Exception as error:
+                failed += 1
+                print("failed", jobs[job], str(error)[:300], flush=True)
+            spent = time.time() - start
+            print("%d of %d done, %.0f s spent, about %.0f s left, %.2f USD" % (
+                number, len(todo), spent, spent / number * (len(todo) - number), cost), flush=True)
+    raise SystemExit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()

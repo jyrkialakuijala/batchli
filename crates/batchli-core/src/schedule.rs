@@ -1,0 +1,800 @@
+//! Which item starts next, with which cap, and which job ends first when the computer is short of memory.
+
+use crate::state::{Run, State};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+
+/// Time constant of the leaky average of each project's usage.
+const USAGE_TIME: f64 = 3600.0;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// What jobs may use together.
+    pub pool_memory: u64,
+    pub pool_cpus: u32,
+    pub gpus: u32,
+    /// Memory and disk that must stay free for people and agents.
+    pub reserve_memory: u64,
+    pub reserve_disk: u64,
+    /// Below this much free disk space the job that has written the most is ended.
+    pub danger_disk: u64,
+    /// The most that one job may write to stdout, stderr and its reports together.
+    pub log_limit: u64,
+    /// The cap of a program that has never run.
+    pub first_memory: u64,
+    /// Directories of projects with a share of their own, in percent. The others divide what is left.
+    pub shares: Vec<(String, f64)>,
+    /// The most memory for one job of the other projects.
+    pub other_job_memory: u64,
+    /// How long a large job waits before smaller ones may no longer pass it.
+    pub patience: f64,
+    /// Below this much free memory jobs are ended, and for how long nothing starts afterwards.
+    pub danger_memory: u64,
+    pub pause: f64,
+}
+
+impl Config {
+    /// Sensible values for a computer: 10 % is kept for people, and at least two cores.
+    pub fn for_computer(memory: u64, cpus: u32, gpus: u32) -> Self {
+        let pool_memory = memory / 10 * 7;
+        Config {
+            pool_memory,
+            pool_cpus: cpus.saturating_sub((cpus / 10).max(2)).max(1),
+            gpus,
+            reserve_memory: memory / 10,
+            reserve_disk: 20_000_000_000,
+            danger_disk: 5_000_000_000,
+            log_limit: 1 << 30,
+            first_memory: (memory / 16).max(1 << 30).min(pool_memory),
+            shares: Vec::new(),
+            other_job_memory: pool_memory / 2,
+            patience: 600.0,
+            danger_memory: memory / 25,
+            pause: 60.0,
+        }
+    }
+
+    /// The group whose share a project uses: its own, or that of all others together.
+    pub fn group<'a>(&'a self, project: &str) -> Option<&'a str> {
+        let inside = |dir: &str| project == dir || project.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+        self.shares.iter().map(|(dir, _)| dir.as_str()).filter(|d| inside(d)).max_by_key(|d| d.len())
+    }
+
+    fn share(&self, group: Option<&str>) -> f64 {
+        let share = match group {
+            Some(g) => self.shares.iter().find(|(d, _)| d == g).map_or(0.0, |s| s.1),
+            None => 100.0 - self.shares.iter().map(|s| s.1).sum::<f64>(),
+        };
+        share.max(1.0)
+    }
+
+    /// The most memory that one job of this project may use.
+    pub fn most(&self, project: &str) -> u64 {
+        if self.shares.is_empty() || self.group(project).is_some() {
+            self.pool_memory
+        } else {
+            self.other_job_memory.min(self.pool_memory)
+        }
+    }
+}
+
+/// What was measured just now.
+#[derive(Clone, Debug, Default)]
+pub struct Measured {
+    pub memory_available: u64,
+    pub disk_free: u64,
+    /// Memory that each running attempt uses, by run and item.
+    pub used: HashMap<(u64, u32), u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Start {
+    pub run: u64,
+    pub item: u32,
+    pub cap: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reason {
+    Memory,
+    MemoryOutside,
+    Cpus,
+    Gpu,
+    Disk,
+    Recovery,
+    Exclusive,
+    LargeJob,
+    After,
+    Jobs,
+}
+
+impl Reason {
+    pub fn text(self) -> &'static str {
+        match self {
+            Reason::Memory => "memory",
+            Reason::MemoryOutside => "memory used by programs outside Batchli",
+            Reason::Cpus => "cpus",
+            Reason::Gpu => "gpu",
+            Reason::Disk => "disk space",
+            Reason::Recovery => "recovery after a shortage of memory",
+            Reason::Exclusive => "an exclusive run",
+            Reason::LargeJob => "a large job that waits its turn",
+            Reason::After => "another run",
+            Reason::Jobs => "its own limit -j",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Decision {
+    pub start: Vec<Start>,
+    /// Why each run with waiting items does not start more.
+    pub waiting: BTreeMap<u64, Reason>,
+}
+
+/// What the scheduler remembers between decisions. Losing it does no harm.
+#[derive(Debug, Default)]
+pub struct Scheduler {
+    usage: HashMap<Option<String>, f64>,
+    updated: Option<f64>,
+    blocked_since: HashMap<u64, f64>,
+    pause_until: f64,
+}
+
+struct Free {
+    memory: u64,
+    /// Memory that is really free, minus what running jobs may still claim.
+    measured: i128,
+    cpus: i64,
+    gpus: i64,
+    jobs: usize,
+}
+
+/// The cap of the next attempt of an item.
+pub fn cap(state: &State, config: &Config, run: &Run, item: u32) -> u64 {
+    let most = config.most(&run.project);
+    if let Some(memory) = run.limits.memory {
+        // An explicit size counts, until a kill has shown that it is too small.
+        return run.entries[item as usize].cap.unwrap_or(0).max(memory).min(most);
+    }
+    let learned = state.estimate(run).and_then(|e| e.cap()).unwrap_or(config.first_memory);
+    learned.max(run.entries[item as usize].cap.unwrap_or(0)).min(most)
+}
+
+impl Scheduler {
+    /// The share of the pool that a running job occupies: the largest of its resources.
+    fn size(config: &Config, cap: u64, cpus: u32) -> f64 {
+        (cap as f64 / config.pool_memory.max(1) as f64).max(f64::from(cpus) / f64::from(config.pool_cpus.max(1)))
+    }
+
+    fn occupied(state: &State, config: &Config) -> HashMap<u64, f64> {
+        let of = |r: &Run| r.running().filter_map(|i| r.attempt(i)).map(|a| Self::size(config, a.cap, r.limits.cpus)).sum();
+        state.active().map(|r| (r.id, of(r))).collect()
+    }
+
+    fn remember(&mut self, state: &State, config: &Config, occupied: &HashMap<u64, f64>, now: f64) {
+        let elapsed = (now - self.updated.unwrap_or(now)).max(0.0);
+        self.updated = Some(now);
+        let keep = (-elapsed / USAGE_TIME).exp();
+        self.usage.values_mut().for_each(|u| *u *= keep);
+        for (id, size) in occupied {
+            let group = config.group(&state.runs[id].project).map(str::to_string);
+            *self.usage.entry(group).or_insert(0.0) += (1.0 - keep) * size;
+        }
+    }
+
+    pub fn decide(&mut self, state: &State, config: &Config, measured: &Measured, now: f64) -> Decision {
+        let mut occupied = Self::occupied(state, config);
+        self.remember(state, config, &occupied, now);
+        let mut decision = Decision::default();
+        let mut started: HashMap<u64, u32> = HashMap::new();
+        let mut free = Free {
+            memory: config.pool_memory,
+            measured: i128::from(measured.memory_available) - i128::from(config.reserve_memory),
+            cpus: i64::from(config.pool_cpus),
+            gpus: i64::from(config.gpus),
+            jobs: 0,
+        };
+        let mut exclusive_runs = false;
+        for run in state.active() {
+            for item in run.running() {
+                let cap = run.attempt(item).map_or(0, |a| a.cap);
+                let used = measured.used.get(&(run.id, item)).copied().unwrap_or(0);
+                free.memory = free.memory.saturating_sub(cap);
+                free.measured -= i128::from(cap.saturating_sub(used));
+                free.cpus -= i64::from(run.limits.cpus);
+                free.gpus -= i64::from(run.limits.gpus);
+                free.jobs += 1;
+                exclusive_runs |= run.limits.exclusive;
+            }
+        }
+
+        let mut candidates: Vec<&Run> = Vec::new();
+        for run in state.active().filter(|r| r.hold.is_none() && r.waiting() > 0) {
+            if state.may_start(run) {
+                candidates.push(run);
+            } else {
+                decision.waiting.insert(run.id, Reason::After);
+            }
+        }
+        self.blocked_since.retain(|id, _| candidates.iter().any(|r| r.id == *id));
+        let everything = if measured.disk_free < config.reserve_disk {
+            Some(Reason::Disk)
+        } else if now < self.pause_until {
+            Some(Reason::Recovery)
+        } else if exclusive_runs {
+            Some(Reason::Exclusive)
+        } else {
+            None
+        };
+        if let Some(reason) = everything {
+            decision.waiting.extend(candidates.iter().map(|r| (r.id, reason)));
+            return decision;
+        }
+
+        // Items not yet taken in this decision, in the order of each run.
+        let mut queues: HashMap<u64, std::vec::IntoIter<u32>> = HashMap::new();
+        let mut first: HashMap<u64, u32> = HashMap::new();
+        for run in &candidates {
+            let mut queue = run.next_items(config.pool_cpus as usize + 1).into_iter();
+            if let Some(item) = queue.next() {
+                first.insert(run.id, item);
+            }
+            queues.insert(run.id, queue);
+        }
+
+        while !candidates.is_empty() {
+            // A run that has waited too long goes first, and nothing passes it.
+            let patient = |r: &&Run| self.blocked_since.get(&r.id).is_some_and(|&t| now - t >= config.patience);
+            let overdue = candidates
+                .iter()
+                .filter(|r| patient(r))
+                .min_by(|a, b| self.blocked_since[&a.id].total_cmp(&self.blocked_since[&b.id]).then(a.id.cmp(&b.id)))
+                .map(|r| r.id);
+            let chosen = match overdue {
+                Some(id) => candidates.iter().position(|r| r.id == id).unwrap_or(0),
+                None => self.best(state, config, &candidates, &occupied),
+            };
+            let run = candidates[chosen];
+            let item = first[&run.id];
+            let cap = cap(state, config, run, item);
+            let running = run.running().len() + started.get(&run.id).copied().unwrap_or(0) as usize;
+            let reason = if run.limits.jobs.is_some_and(|j| running >= j as usize) {
+                Some(Reason::Jobs)
+            } else {
+                Self::obstacle(&free, run, cap)
+            };
+            let Some(reason) = reason else {
+                decision.start.push(Start { run: run.id, item, cap });
+                self.blocked_since.remove(&run.id);
+                *started.entry(run.id).or_insert(0) += 1;
+                *occupied.entry(run.id).or_insert(0.0) += Self::size(config, cap, run.limits.cpus);
+                free.memory -= cap;
+                free.measured -= i128::from(cap);
+                free.cpus -= i64::from(run.limits.cpus);
+                free.gpus -= i64::from(run.limits.gpus);
+                free.jobs += 1;
+                if run.limits.exclusive {
+                    candidates.iter().filter(|r| r.id != run.id || run.waiting() > 1).for_each(|r| {
+                        decision.waiting.insert(r.id, Reason::Exclusive);
+                    });
+                    return decision;
+                }
+                match queues.get_mut(&run.id).and_then(Iterator::next) {
+                    Some(item) => drop(first.insert(run.id, item)),
+                    None => drop(candidates.remove(chosen)),
+                }
+                continue;
+            };
+            decision.waiting.insert(run.id, reason);
+            candidates.remove(chosen);
+            // Its own limit, or memory taken by others, is not a matter of turns: waiting for our jobs would not help.
+            // A run that has jobs running gets its turns; otherwise a flood of long jobs would pass the shares.
+            let ours = !matches!(reason, Reason::Jobs | Reason::MemoryOutside) && free.jobs > 0 && running == 0;
+            if !ours {
+                self.blocked_since.remove(&run.id);
+            } else {
+                self.blocked_since.entry(run.id).or_insert(now);
+                // An exclusive run needs an empty computer, so it cannot wait for a gap.
+                if overdue.is_some() || reason == Reason::Exclusive {
+                    for other in &candidates {
+                        decision.waiting.insert(other.id, Reason::LargeJob);
+                    }
+                    return decision;
+                }
+            }
+        }
+        decision
+    }
+
+    fn obstacle(free: &Free, run: &Run, cap: u64) -> Option<Reason> {
+        if run.limits.exclusive && free.jobs > 0 {
+            Some(Reason::Exclusive)
+        } else if i64::from(run.limits.gpus) > free.gpus {
+            Some(Reason::Gpu)
+        } else if i64::from(run.limits.cpus) > free.cpus {
+            Some(Reason::Cpus)
+        } else if cap > free.memory {
+            Some(Reason::Memory)
+        } else if i128::from(cap) > free.measured {
+            Some(Reason::MemoryOutside)
+        } else {
+            None
+        }
+    }
+
+    /// The order of work (DESIGN.md, 6.3): project shares, then submitters, then experiments, then generations.
+    fn best(&self, state: &State, config: &Config, candidates: &[&Run], occupied: &HashMap<u64, f64>) -> usize {
+        let sum = |keep: &dyn Fn(&Run) -> bool| -> f64 {
+            // Sorted, so that rounding does not depend on the order of a hash table.
+            let mut sizes: Vec<f64> = occupied.iter().filter(|(id, _)| keep(&state.runs[id])).map(|(_, s)| *s).collect();
+            sizes.sort_by(f64::total_cmp);
+            sizes.iter().sum()
+        };
+        let score = |run: &Run| -> [f64; 5] {
+            let group = config.group(&run.project);
+            let usage = self.usage.get(&group.map(str::to_string)).copied().unwrap_or(0.0);
+            let now = sum(&|r| config.group(&r.project) == group);
+            let mine = |r: &Run| r.project == run.project && r.submitter == run.submitter;
+            // The submitter's newest experiment gets half, and the others divide the rest.
+            let mut names: BTreeMap<&str, u64> = BTreeMap::new();
+            for r in candidates.iter().filter(|r| mine(r)) {
+                let newest = names.entry(&r.name).or_insert(0);
+                *newest = (*newest).max(r.id);
+            }
+            let is_newest = names.values().max() == names.get(run.name.as_str());
+            let weight = match names.len() {
+                0 | 1 => 1.0,
+                _ if is_newest => 0.5,
+                n => 0.5 / (n - 1) as f64,
+            };
+            let age = state.newest(&run.project, &run.name).map_or(0, |n| n.generation - run.generation);
+            [
+                (usage + now) / config.share(group),
+                sum(&|r| r.project == run.project),
+                sum(&mine),
+                sum(&|r| mine(r) && r.name == run.name) / weight,
+                sum(&|r| r.id == run.id) * 2f64.powi(age.min(60) as i32),
+            ]
+        };
+        let compare = |a: &[f64; 5], b: &[f64; 5]| {
+            // Nearly equal counts as equal, so that rounding never decides.
+            let differ = |x: f64, y: f64| (x - y).abs() > 1e-9;
+            a.iter().zip(b).find(|(x, y)| differ(**x, **y)).map_or(Ordering::Equal, |(x, y)| x.total_cmp(y))
+        };
+        let scores: Vec<[f64; 5]> = candidates.iter().map(|r| score(r)).collect();
+        // Among equals, the newest question first.
+        let mut best = 0;
+        for i in 1..candidates.len() {
+            let order = compare(&scores[i], &scores[best]).then(candidates[best].id.cmp(&candidates[i].id));
+            if order == Ordering::Less {
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// When memory is short: the job to end now, if any. Then nothing starts for a while.
+    pub fn relieve(&mut self, state: &State, config: &Config, measured: &Measured, now: f64) -> Option<(u64, u32)> {
+        if measured.memory_available >= config.danger_memory {
+            return None;
+        }
+        self.pause_until = now + config.pause;
+        self.victims(state, config).into_iter().next()
+    }
+
+    /// Restartable jobs in the order in which they are ended (DESIGN.md, 5.7).
+    pub fn victims(&self, state: &State, config: &Config) -> Vec<(u64, u32)> {
+        let occupied = Self::occupied(state, config);
+        let mut jobs: Vec<(f64, u32, f64, u64, u32)> = Vec::new();
+        for run in state.active().filter(|r| r.restartable()) {
+            let group = config.group(&run.project);
+            let use_of_group: f64 =
+                occupied.iter().filter(|(id, _)| config.group(&state.runs[id].project) == group).map(|(_, s)| *s).sum();
+            let over = use_of_group / config.share(group);
+            let age = state.newest(&run.project, &run.name).map_or(0, |n| n.generation - run.generation);
+            for item in run.running() {
+                let started = run.attempt(item).map_or(0.0, |a| a.started);
+                jobs.push((over, age, started, run.id, item));
+            }
+        }
+        // Most over its share, then the oldest generation, then the least work lost.
+        jobs.sort_by(|a, b| {
+            let over = if (a.0 - b.0).abs() > 1e-9 { b.0.total_cmp(&a.0) } else { Ordering::Equal };
+            over.then(b.1.cmp(&a.1)).then(b.2.total_cmp(&a.2)).then(b.3.cmp(&a.3)).then(b.4.cmp(&a.4))
+        });
+        jobs.into_iter().map(|j| (j.3, j.4)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Event, Submission};
+    use crate::outcome::Cause;
+    use crate::random::Random;
+    use crate::state::testing::*;
+
+    fn config() -> Config {
+        Config { shares: vec![("/precious".into(), 90.0)], first_memory: G, ..Config::for_computer(100 * G, 32, 1) }
+    }
+    fn plenty() -> Measured {
+        Measured { memory_available: 100 * G, disk_free: 1 << 40, used: HashMap::new() }
+    }
+    fn add(s: &mut State, project: &str, name: &str, items: usize) -> u64 {
+        add_with(s, project, name, items, |_| {})
+    }
+    fn add_with(s: &mut State, project: &str, name: &str, items: usize, change: impl FnOnce(&mut Submission)) -> u64 {
+        let mut sub = submission(s, project, name, items);
+        change(&mut sub);
+        submit(s, sub)
+    }
+    fn carry_out(s: &mut State, d: &Decision) {
+        for x in &d.start {
+            start(s, x.run, x.item, x.cap);
+        }
+    }
+    fn count(d: &Decision, run: u64) -> usize {
+        d.start.iter().filter(|x| x.run == run).count()
+    }
+
+    #[test]
+    fn a_computer_keeps_a_reserve() {
+        let c = Config::for_computer(100 * G, 32, 1);
+        assert_eq!(c.pool_cpus, 29);
+        assert!(c.pool_memory + c.reserve_memory < 100 * G);
+        let small = Config::for_computer(2 * G, 2, 0);
+        assert!(small.pool_cpus == 1 && small.first_memory <= small.pool_memory);
+    }
+
+    #[test]
+    fn nothing_to_do() {
+        let d = Scheduler::default().decide(&State::default(), &config(), &plenty(), 0.0);
+        assert!(d.start.is_empty() && d.waiting.is_empty());
+    }
+
+    #[test]
+    fn cpus_limit_the_number_of_jobs() {
+        let mut s = State::default();
+        let id = add(&mut s, "/precious", "x", 100);
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        assert_eq!(d.start.len(), 29);
+        assert_eq!(d.waiting[&id], Reason::Cpus);
+        let mut items: Vec<u32> = d.start.iter().map(|x| x.item).collect();
+        items.sort();
+        items.dedup();
+        assert_eq!(items.len(), 29, "no item twice");
+    }
+
+    #[test]
+    fn caps_together_fit_in_the_pool() {
+        let mut s = State::default();
+        let id = add_with(&mut s, "/precious", "x", 100, |x| x.limits.memory = Some(20 * G));
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        assert_eq!(d.start.len(), 3);
+        assert_eq!(d.waiting[&id], Reason::Memory);
+    }
+
+    #[test]
+    fn memory_used_outside_counts() {
+        let mut s = State::default();
+        let id = add_with(&mut s, "/precious", "x", 100, |x| x.limits.memory = Some(20 * G));
+        let measured = Measured { memory_available: 35 * G, ..plenty() };
+        let d = Scheduler::default().decide(&s, &config(), &measured, 0.0);
+        assert_eq!(d.start.len(), 1, "35 available, 10 reserved");
+        assert_eq!(d.waiting[&id], Reason::MemoryOutside);
+    }
+
+    #[test]
+    fn memory_that_running_jobs_may_still_claim_counts() {
+        let mut s = State::default();
+        let id = add_with(&mut s, "/precious", "x", 3, |x| x.limits.memory = Some(20 * G));
+        start(&mut s, id, 0, 20 * G);
+        let mut measured = Measured { memory_available: 45 * G, ..plenty() };
+        assert_eq!(Scheduler::default().decide(&s, &config(), &measured, 0.0).start.len(), 0);
+        measured.used.insert((id, 0), 19 * G);
+        assert_eq!(Scheduler::default().decide(&s, &config(), &measured, 0.0).start.len(), 1);
+    }
+
+    #[test]
+    fn the_limits_of_a_run() {
+        let mut s = State::default();
+        let id = add_with(&mut s, "/precious", "x", 100, |x| x.limits.jobs = Some(4));
+        let mut scheduler = Scheduler::default();
+        let d = scheduler.decide(&s, &config(), &plenty(), 0.0);
+        assert_eq!((d.start.len(), d.waiting[&id]), (4, Reason::Jobs));
+        carry_out(&mut s, &d);
+        assert!(scheduler.decide(&s, &config(), &plenty(), 1.0).start.is_empty());
+    }
+
+    #[test]
+    fn one_gpu_job_at_a_time() {
+        let mut s = State::default();
+        let id = add_with(&mut s, "/precious", "x", 5, |x| x.limits.gpus = 1);
+        let other = add(&mut s, "/precious", "y", 2);
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        assert_eq!((count(&d, id), count(&d, other), d.waiting[&id]), (1, 2, Reason::Gpu));
+    }
+
+    #[test]
+    fn a_full_disk_stops_everything() {
+        let mut s = State::default();
+        let id = add(&mut s, "/precious", "x", 5);
+        let d = Scheduler::default().decide(&s, &config(), &Measured { disk_free: 1, ..plenty() }, 0.0);
+        assert!(d.start.is_empty());
+        assert_eq!(d.waiting[&id], Reason::Disk);
+    }
+
+    #[test]
+    fn held_and_dependent_runs_wait() {
+        let mut s = State::default();
+        let a = add(&mut s, "/precious", "a", 1);
+        let b = add_with(&mut s, "/precious", "b", 1, |x| x.after = vec![a]);
+        let c = add(&mut s, "/precious", "c", 1);
+        s.apply(&Event::Held { run: c, kill: false, by: "x".into(), reason: String::new(), time: 0.0 }).unwrap();
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        assert_eq!(d.start.iter().map(|x| x.run).collect::<Vec<_>>(), [a]);
+        assert_eq!(d.waiting[&b], Reason::After);
+        carry_out(&mut s, &d);
+        end(&mut s, a, 0, Cause::Ok);
+        assert_eq!(count(&Scheduler::default().decide(&s, &config(), &plenty(), 1.0), b), 1);
+    }
+
+    #[test]
+    fn the_precious_project_gets_its_share() {
+        let mut s = State::default();
+        let p = add(&mut s, "/precious", "x", 1000);
+        let o = add(&mut s, "/other", "y", 1000);
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        assert_eq!(count(&d, p) + count(&d, o), 29);
+        assert!((25..=27).contains(&count(&d, p)), "{}", count(&d, p));
+    }
+
+    #[test]
+    fn subdirectories_belong_to_the_project() {
+        let c = config();
+        assert_eq!(c.group("/precious/sub"), Some("/precious"));
+        assert_eq!(c.group("/precious2"), None);
+        assert_eq!(c.most("/precious/sub"), c.pool_memory);
+        assert_eq!(c.most("/x"), c.other_job_memory);
+        assert_eq!(Config { shares: vec![], ..c }.most("/x"), config().pool_memory);
+    }
+
+    #[test]
+    fn an_unused_share_is_lent() {
+        let mut s = State::default();
+        let o = add(&mut s, "/other", "y", 1000);
+        assert_eq!(count(&Scheduler::default().decide(&s, &config(), &plenty(), 0.0), o), 29);
+    }
+
+    #[test]
+    fn other_projects_divide_their_share() {
+        let mut s = State::default();
+        let a = add(&mut s, "/a", "x", 100);
+        let b = add(&mut s, "/b", "x", 100);
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        assert!(count(&d, a).abs_diff(count(&d, b)) <= 1);
+    }
+
+    #[test]
+    fn submitters_of_a_project_are_equal() {
+        let mut s = State::default();
+        let many: Vec<u64> = (0..5).map(|i| add(&mut s, "/precious", &format!("m{i}"), 100)).collect();
+        let one = add_with(&mut s, "/precious", "other", 100, |x| x.submitter = "agent:2".into());
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        let flood: usize = many.iter().map(|&id| count(&d, id)).sum();
+        assert!(flood.abs_diff(count(&d, one)) <= 1, "{flood} against {}", count(&d, one));
+    }
+
+    #[test]
+    fn the_newest_experiment_gets_half() {
+        let mut s = State::default();
+        let old: Vec<u64> = (0..3).map(|i| add(&mut s, "/precious", &format!("x{i}"), 100)).collect();
+        let new = add(&mut s, "/precious", "new", 100);
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        assert!((13..=16).contains(&count(&d, new)), "{}", count(&d, new));
+        assert!(old.iter().all(|&id| (3..=6).contains(&count(&d, id))));
+    }
+
+    #[test]
+    fn older_generations_fade() {
+        let mut s = State::default();
+        let ids: Vec<u64> = (0..3).map(|_| add(&mut s, "/precious", "x", 100)).collect();
+        let d = Scheduler::default().decide(&s, &config(), &plenty(), 0.0);
+        let got: Vec<usize> = ids.iter().map(|&id| count(&d, id)).collect();
+        assert!(got[2] >= 15 && got[1] >= 7 && got[0] >= 3 && got[2] > got[1] && got[1] > got[0], "{got:?}");
+    }
+
+    #[test]
+    fn a_flood_of_long_jobs_does_not_pass_the_precious_project() {
+        let mut s = State::default();
+        let flood = add_with(&mut s, "/other", "flood", 1000, |x| x.limits.memory = Some(10 * G));
+        let mut scheduler = Scheduler::default();
+        let d = scheduler.decide(&s, &config(), &plenty(), 0.0);
+        assert_eq!(count(&d, flood), 7);
+        carry_out(&mut s, &d);
+        let precious = add_with(&mut s, "/precious", "x", 1000, |x| x.limits.memory = Some(10 * G));
+        scheduler.decide(&s, &config(), &plenty(), 10.0);
+        // The jobs of the flood last longer than the patience. Each place that they leave goes to the precious project.
+        for (i, start) in d.start.iter().take(5).enumerate() {
+            end(&mut s, flood, start.item, Cause::Ok);
+            let next = scheduler.decide(&s, &config(), &plenty(), 2000.0 * (i + 1) as f64);
+            assert_eq!((count(&next, precious), count(&next, flood)), (1, 0), "place {i}");
+            carry_out(&mut s, &next);
+        }
+    }
+
+    #[test]
+    fn small_jobs_fill_the_gap_until_patience_ends() {
+        let mut s = State::default();
+        let small = add_with(&mut s, "/precious", "small", 1000, |x| x.limits.memory = Some(10 * G));
+        let mut scheduler = Scheduler::default();
+        let d = scheduler.decide(&s, &config(), &plenty(), 0.0);
+        assert_eq!(count(&d, small), 7, "70 of the pool's GiB");
+        carry_out(&mut s, &d);
+        let big = add_with(&mut s, "/precious", "big", 1, |x| x.limits.memory = Some(60 * G));
+        // One small job ends: at first another small one takes its place.
+        end(&mut s, small, d.start[0].item, Cause::Ok);
+        let d2 = scheduler.decide(&s, &config(), &plenty(), 10.0);
+        assert_eq!((count(&d2, small), d2.waiting[&big]), (1, Reason::Memory));
+        carry_out(&mut s, &d2);
+        // After the patience, the computer empties for the large job.
+        end(&mut s, small, d.start[1].item, Cause::Ok);
+        let d3 = scheduler.decide(&s, &config(), &plenty(), 700.0);
+        assert!(d3.start.is_empty());
+        assert_eq!(d3.waiting[&small], Reason::LargeJob);
+        for item in s.runs[&small].running().collect::<Vec<_>>() {
+            end(&mut s, small, item, Cause::Ok);
+        }
+        assert_eq!(count(&scheduler.decide(&s, &config(), &plenty(), 800.0), big), 1);
+    }
+
+    #[test]
+    fn a_large_job_does_not_stop_others_when_the_memory_is_used_outside() {
+        let mut s = State::default();
+        let big = add_with(&mut s, "/precious", "big", 1, |x| x.limits.memory = Some(60 * G));
+        let small = add(&mut s, "/precious", "small", 2000);
+        let mut scheduler = Scheduler::default();
+        let measured = Measured { memory_available: 45 * G, ..plenty() };
+        for step in 0..5 {
+            let d = scheduler.decide(&s, &config(), &measured, 700.0 * f64::from(step));
+            assert!(count(&d, small) > 0, "step {step}");
+            assert_eq!(d.waiting[&big], Reason::MemoryOutside);
+            carry_out(&mut s, &d);
+            for item in s.runs[&small].running().collect::<Vec<_>>() {
+                end(&mut s, small, item, Cause::Ok);
+            }
+        }
+    }
+
+    #[test]
+    fn an_exclusive_run_is_alone() {
+        let mut s = State::default();
+        let other = add(&mut s, "/precious", "other", 100);
+        let mut scheduler = Scheduler::default();
+        let d = scheduler.decide(&s, &config(), &plenty(), 0.0);
+        carry_out(&mut s, &d);
+        let alone = add_with(&mut s, "/precious", "alone", 2, |x| x.limits.exclusive = true);
+        end(&mut s, other, d.start[0].item, Cause::Ok);
+        let d = scheduler.decide(&s, &config(), &plenty(), 1.0);
+        assert!(d.start.is_empty(), "the computer empties first");
+        assert_eq!(d.waiting[&alone], Reason::Exclusive);
+        for item in s.runs[&other].running().collect::<Vec<_>>() {
+            end(&mut s, other, item, Cause::Ok);
+        }
+        let d = scheduler.decide(&s, &config(), &plenty(), 2.0);
+        assert_eq!((d.start.len(), count(&d, alone)), (1, 1));
+        carry_out(&mut s, &d);
+        let d = scheduler.decide(&s, &config(), &plenty(), 3.0);
+        assert!(d.start.is_empty());
+        assert_eq!(d.waiting[&other], Reason::Exclusive);
+    }
+
+    #[test]
+    fn caps_are_learned() {
+        let mut s = State::default();
+        let id = add(&mut s, "/precious", "x", 100);
+        assert_eq!(cap(&s, &config(), &s.runs[&id], 0), G, "the first cap");
+        start(&mut s, id, 0, G);
+        let mut e = ended(&s, id, 0, Cause::Ok);
+        e.peak = 4 * G;
+        s.apply(&Event::Ended(Box::new(e))).unwrap();
+        assert_eq!(cap(&s, &config(), &s.runs[&id], 1), 6 * G);
+    }
+
+    #[test]
+    fn a_cap_is_never_above_what_the_project_may_use() {
+        let mut s = State::default();
+        let id = add_with(&mut s, "/other", "x", 1, |x| x.limits.memory = Some(500 * G));
+        assert_eq!(cap(&s, &config(), &s.runs[&id], 0), config().other_job_memory);
+    }
+
+    #[test]
+    fn an_explicit_size_grows_after_a_memory_kill() {
+        let mut s = State::default();
+        let id = add_with(&mut s, "/precious", "x", 1, |x| x.limits.memory = Some(2 * G));
+        start(&mut s, id, 0, 2 * G);
+        end(&mut s, id, 0, Cause::MemoryCap);
+        assert_eq!(cap(&s, &config(), &s.runs[&id], 0), 4 * G);
+    }
+
+    #[test]
+    fn a_shortage_ends_one_job_and_pauses() {
+        let mut s = State::default();
+        let p = add(&mut s, "/precious", "x", 100);
+        let o = add(&mut s, "/other", "y", 100);
+        let single = add_with(&mut s, "/other", "z", 0, |x| x.items = vec![]);
+        for i in 0..5 {
+            start(&mut s, o, i, G);
+        }
+        start(&mut s, single, 0, G);
+        start(&mut s, p, 0, G);
+        let mut scheduler = Scheduler::default();
+        assert_eq!(scheduler.relieve(&s, &config(), &plenty(), 0.0), None);
+        let short = Measured { memory_available: G, ..plenty() };
+        assert_eq!(scheduler.relieve(&s, &config(), &short, 100.0).unwrap().0, o, "the project over its share");
+        assert!(!scheduler.victims(&s, &config()).iter().any(|v| v.0 == single), "never what cannot be repeated");
+        assert_eq!(scheduler.decide(&s, &config(), &plenty(), 130.0).waiting[&p], Reason::Recovery);
+        assert!(!scheduler.decide(&s, &config(), &plenty(), 161.0).start.is_empty());
+    }
+
+    #[test]
+    fn old_generations_and_young_attempts_end_first() {
+        let mut s = State::default();
+        let old = add(&mut s, "/precious", "x", 5);
+        let new = add(&mut s, "/precious", "x", 5);
+        for (run, item, time) in [(new, 0, 50.0), (old, 0, 10.0), (old, 1, 30.0)] {
+            s.apply(&Event::Started { run, item, attempt: 1, time, cap: G, boot: "b".into() }).unwrap();
+        }
+        assert_eq!(Scheduler::default().victims(&s, &config()), [(old, 1), (old, 0), (new, 0)]);
+    }
+
+    #[test]
+    fn many_items_do_not_slow_a_decision_much() {
+        let mut s = State::default();
+        add(&mut s, "/precious", "x", 100_000);
+        let mut scheduler = Scheduler::default();
+        let start = std::time::Instant::now();
+        (0..20).for_each(|i| drop(scheduler.decide(&s, &config(), &plenty(), f64::from(i))));
+        assert!(start.elapsed().as_secs_f64() < 2.0, "{:?}", start.elapsed());
+    }
+
+    /// Random days: the pool is never exceeded, nothing starts twice, and all work gets done.
+    #[test]
+    fn random_days_respect_every_limit_and_finish() {
+        for seed in 0..60 {
+            let mut random = Random::new(seed);
+            let (mut s, c, mut scheduler) = (State::default(), config(), Scheduler::default());
+            let mut now = 0.0;
+            for _ in 0..12 {
+                let project = ["/precious", "/a", "/b"][random.below(3) as usize];
+                let name = format!("n{}", random.below(3));
+                let items = 1 + random.below(20) as usize;
+                add_with(&mut s, project, &name, items, |x| {
+                    x.limits.memory = Some((1 + random.below(35)) * G);
+                    x.limits.cpus = 1 + random.below(8) as u32;
+                    x.limits.gpus = u32::from(random.below(6) == 0);
+                    x.limits.exclusive = random.below(10) == 0;
+                });
+            }
+            let mut steps = 0;
+            while s.active().next().is_some() {
+                let d = scheduler.decide(&s, &c, &plenty(), now);
+                carry_out(&mut s, &d);
+                let running: Vec<(&Run, u32)> = s.active().flat_map(|r| r.running().map(move |i| (r, i))).collect();
+                let caps: u64 = running.iter().map(|(r, i)| r.attempt(*i).unwrap().cap).sum();
+                assert!(caps <= c.pool_memory);
+                assert!(running.iter().map(|(r, _)| r.limits.cpus).sum::<u32>() <= c.pool_cpus);
+                assert!(running.iter().map(|(r, _)| r.limits.gpus).sum::<u32>() <= c.gpus);
+                assert!(running.len() == 1 || running.iter().all(|(r, _)| !r.limits.exclusive));
+                assert!(!running.is_empty(), "seed {seed}: work waits but nothing runs: {:?}", d.waiting);
+                let (run, item) = (running[random.below(running.len() as u64) as usize].0.id, 0);
+                let item = s.runs[&run].running().nth(item).unwrap();
+                end(&mut s, run, item, Cause::Ok);
+                now += random.below(300) as f64;
+                steps += 1;
+                assert!(steps < 5000);
+            }
+        }
+    }
+}

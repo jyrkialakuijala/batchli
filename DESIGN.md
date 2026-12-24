@@ -1,7 +1,8 @@
 # Batchli: design
 
-Status: design only, no code yet. Licence: Apache 2.0. Language: Rust. Platform: Linux with cgroup v2 and systemd;
-helpers may also be Macs. Revision 4, 2026-12-24. Where the documents differ, this one decides.
+Status: early code for stage 1, unit-tested only. Licence: Apache 2.0. Language: Rust. Platform: Linux with cgroup v2 and systemd;
+helpers may also be Macs. Revision 5, 2026-12-24. Where the documents differ, this one decides,
+except for the commands: those are in [CLIENT.md](CLIENT.md), chosen by asking agents which ones they expect.
 
 ## 1. Purpose
 
@@ -44,7 +45,7 @@ crashed and took all agent sessions with it. Two mechanisms matter:
 | Not | Meaning | Instead |
 |---|---|---|
 | A cluster manager | One main computer and a few helpers (section 9). No shared file system, no containers, Linux only, except on some later helpers ([LATER.md](LATER.md)) | A cluster scheduler |
-| A workflow engine | No dependencies between jobs and no workflow language | A script or agent calls `wait`, then submits the next step |
+| A workflow engine | No workflow language. One run can wait for another (`--after`), and no more | A script or agent calls `wait`, then submits the next step |
 | A security boundary | Limits stop accidents, not hostile programs. All clients have the same rights | Separate accounts or virtual machines |
 | An experiment designer | It stores results and counts comparisons. It does not choose experiments, judge them or call AI models | The agent or the human |
 | A service manager | Only work that ends. No servers, no timed tasks | systemd |
@@ -70,7 +71,7 @@ letting old generations fade.
 ### 2.1 The normal way: one program, one item
 
 ```
-batchli map --items items.txt -- ./generate --seed {}
+batchli run --name generate ./generate --seed {} :::: items.txt
 ```
 
 Each line of `items.txt` is one item and replaces `{}`. Each item runs as its own process. The program handles its item
@@ -99,9 +100,9 @@ To report results, the program prints a line on stderr with any keys it likes:
    optional.
 2. **Nothing has to be declared.** The project defaults to the enclosing repository, the experiment to the program's
    name (for `python3 sweep.py` and other interpreters, the script's name), threads to 1, and memory to a learned value.
-   `--experiment NAME` sets another name.
-3. **Every item has its own output directory**, `$BATCHLI_OUTPUT`. It appears under its final name only when the item
-   succeeds, so half-written results are never mistaken for finished ones.
+   `--name NAME` sets another name.
+3. **Every item has its own output directory**, `$BATCHLI_OUTPUT_DIR`. It appears under its final name only when the
+   item succeeds, so half-written results are never mistaken for finished ones.
 4. **The adaptive interface (section 4) is for special cases only.**
 
 ### 2.3 A single command
@@ -115,18 +116,18 @@ its job id on stderr, and says there when it waits in the queue.
   while the first is still queued or running, the client attaches to the existing job and says so. `--new` starts a
   second one.
 - **A job is not run twice by surprise.** A single command may have effects that must not be repeated, so it is
-  restarted only if it was submitted with `--restartable`. Items of `batchli map` are always treated as restartable.
-- **Jobs do not submit jobs.** A job that calls `batchli run`, `map` or `wait` gets an error that says why. Otherwise
+  restarted only if it was submitted with `--retries N`. Items of a list are always treated as restartable.
+- **Jobs do not submit jobs.** A job that calls `batchli run` or `wait` gets an error that says why. Otherwise
   all places could fill with jobs that wait for their own children.
 
 ### 2.4 Which form to use
 
 | Case | Form |
 |---|---|
-| Independent items of about 1 s or more | `batchli map`, nothing else |
+| Independent items of about 1 s or more | `batchli run` with items, nothing else |
 | Items much shorter than 1 s | Let one item stand for a group of them |
 | Slow start, such as loading a model; or a large shared cache | Adaptive job with `batchli-worker` |
-| One long computation | `batchli run --restartable`, with checkpoints in `$BATCHLI_STATE` |
+| One long computation | `batchli run --retries 3`, with checkpoints in `$BATCHLI_STATE` |
 
 ### 2.5 Results
 
@@ -140,24 +141,24 @@ its job id on stderr, and says there when it waits in the queue.
 - An item's identity is its text (plus an occurrence number for repeated lines), not its position in the file.
 - `$BATCHLI_SEED` is derived from the item's identity, so that it is the same in every version of the program.
 - An item may run twice, but **only one attempt counts**: the first one that the main computer's journal records as
-  complete (section 8.1). Effects outside `$BATCHLI_OUTPUT` are the program's own responsibility.
+  complete (section 8.1). Effects outside `$BATCHLI_OUTPUT_DIR` are the program's own responsibility.
 - An experiment that compares by `score` declares its direction with `--maximize score` or `--minimize score`. A score
   that is not a number counts as a failure. Without a direction, scores are shown but not called better or worse.
 
 ### 2.6 Where things are stored
 
 ```
-<root>/<project>/<experiment>/g<generation>/results
-<root>/<project>/<experiment>/g<generation>/<item key>/state
-<root>/<project>/<experiment>/g<generation>/<item key>/a<attempt>/{output,log,about}
+<root>/projects/<project>-<hash>/<experiment>/g<generation>/{results.tsv,log}
+<root>/projects/<project>-<hash>/<experiment>/g<generation>/<item>/state
+<root>/projects/<project>-<hash>/<experiment>/g<generation>/<item>/a<attempt>/{output,stdout,stderr,order}
 ```
 
 `<root>` is `/var/lib/batchli`, or `$XDG_STATE_HOME/batchli` for a user service. The journal, program versions and
 learned history have their own directories beside the projects. `state` belongs to the item, not to the attempt, so the
 next attempt continues from it. A helper copies finished checkpoints back to the main computer.
 
-The item key is a hash of the item's identity. `about` names the item, job, version and computer, so that a file can be
-traced back without the service.
+`<item>` is the item's text. When that is not a good file name, or occurs twice, a part of the item key follows. The key
+is a hash of the item's identity. `order` has the exact command, directory and variables of the attempt.
 
 | Record | Kept | Deleted first when disk is short |
 |---|---|---|
@@ -251,7 +252,7 @@ stop=0
 
 | Variable | Meaning |
 |---|---|
-| `BATCHLI_OUTPUT` | Output directory of this item |
+| `BATCHLI_OUTPUT_DIR` | Output directory of this item |
 | `BATCHLI_SEED` | Seed derived from the item |
 | `BATCHLI_STATE` | Private directory that survives restarts, for checkpoints |
 | `BATCHLI_CONTROL` | Path of the control file |
@@ -307,7 +308,7 @@ Reports from jobs are advisory. The kernel's measurements decide.
   kill an obedient job. Memory goes to another job only after it has been measured as free.
 - **Shrink cores:** tell the job. If they are needed at once, narrow the affinity immediately; the pool catches up.
 - Grants grow slowly, about once every 60 s per job, and may shrink at once. This prevents oscillation.
-- For `batchli map`, none of this is needed: the service starts fewer or more items.
+- For `batchli run` with items, none of this is needed: the service starts fewer or more items.
 
 ### 5.3 When a job does not comply
 
@@ -371,7 +372,8 @@ counts, whatever the exit code.
 | `needs_room` | The service stopped it for the reserve, a reservation or another project | Requeue |
 | `superseded` | The service stopped it for a newer generation | Back to the queue of its own generation, where it fades (6.3) |
 | `disobedient` | The steps of 5.3 | Requeue once, not adaptive |
-| `disk` | The service stopped it for disk space | Requeue once, then failed |
+| `disk` | The disk was nearly full, and this job had written the most | Failed: it would fill the disk again |
+| `log_limit` | It wrote more than 1 GiB (a setting) to stdout, stderr and its reports | Failed |
 | `lost` | A silent helper, or a crash of the service that left no record | Requeue |
 | `suspect` | The computer went down while it ran | Requeue once, alone. After a second time it is held for a human |
 | `too_large` | Needs more than its project may use, or than any computer has | Refused at submission, or failed |
@@ -425,9 +427,9 @@ job_cores_max = 2
 
 - A project is charged for its **largest** share of any resource (dominant resource fairness), measured as a leaky
   average with a time constant of 3600 s. An idle project therefore builds up no lasting credit.
-- Unused share is lent out. Cores can be lent freely. Memory is lent only to adaptive or restartable jobs,
-  which includes every `batchli map`. When the owner has work that could start, borrowers get no new memory, and their
-  restartable jobs are stopped as needed (5.7).
+- Unused share is lent out. Cores can be lent freely. Memory is lent only to adaptive or restartable jobs, which
+  includes every `batchli run` with items. When the owner has work that could start, borrowers get no new memory, and
+  their restartable jobs are stopped as needed (5.7).
 - A project has a limit on queued items (initially 1,000,000). A submission beyond it is refused with the current count.
 
 ### 6.2 Interactive reserve
@@ -451,7 +453,7 @@ equally.
 
 **Within an experiment:** each newer generation halves the weight of the older ones. Relevance decays by generations,
 not by hours. A new generation comes from submitting the experiment again with a changed program, or from
-`update --rerun` (7.1). Adding items extends the current generation and runs only the new ones.
+`rerun` (7.1). Adding items extends the current generation and runs only the new ones.
 
 **Within a batch:** shuffled order, the same in every generation. Smallest-first is not used here, because it would make
 partial results unrepresentative.
@@ -509,12 +511,12 @@ placement alone can change a timing. CPU time is recorded for every job.
 An agent can look at an unfinished experiment and stop it when the rest would add nothing.
 
 ```
-batchli peek generate
-batchli wait generate --done 50
+batchli results generate
+batchli wait generate --count 50
 batchli stop generate --reason "worse than version 7 on almost every item"
 ```
 
-`peek` returns a short digest at once and never disturbs the running work:
+`results` returns a short digest at once and never disturbs the running work:
 
 ```
 question=Is the new filter better than version 7?
@@ -542,8 +544,8 @@ next=batchli stop generate --reason "..." or batchli wait generate
 - **The numbers above only illustrate.** The method is not chosen yet (section 14), and no range is shown before a
   simulation confirms that it is right as often as it claims, also under repeated looks.
 - **It shows what is missing:** items still running, failed or timed out, since slow items may differ from quick ones.
-- **One long computation** has no items. It prints `score` repeatedly, and `peek` returns a thinned curve over time.
-- **No polling.** `wait --done 50` returns when 50 items are finished, or earlier if the batch fails or ends.
+- **One long computation** has no items. It prints `score` repeatedly, and `results` returns a thinned curve over time.
+- **No polling.** `wait --count 50` returns when 50 items are finished, or earlier if the batch fails or ends.
 - **The question is optional.** `--question` stores one sentence at submission. It reminds an agent that has lost its
   context what the experiment was for, and tells a human the same.
 - **A mistaken stop is cheap.** `stop` keeps all results, and `batchli resume generate` continues with the unfinished
@@ -574,7 +576,7 @@ may still show *where* it loses, and only the agent knows whether that matters.
 ### 7.1 Replacing a binary
 
 ```
-batchli update generate target/release/generate
+batchli update generate --program target/release/generate
 ```
 
 - The service keeps its own copy of each version, identified by hash, and binds an item to a version **when it starts**.
@@ -587,7 +589,7 @@ There are two kinds of change:
 | Change | Command | Effect |
 |---|---|---|
 | A fix that leaves finished results valid | `batchli update` | The same generation continues with the unfinished items |
-| A new idea to compare with the old one | `batchli update --rerun` | A new generation starts from the first item, in the same order, and the old one fades |
+| A new idea to compare with the old one | `batchli rerun` | A new generation starts from the first item, in the same order, and the old one fades |
 
 Only the second can be compared with the old version, because a comparison needs items that both have finished.
 
@@ -602,8 +604,8 @@ Only the second can be compared with the old version, because a comparison needs
 
 ### 7.2 Checkpoints
 
-- For `batchli map`, finished items are the checkpoint, and nothing else is needed.
-- For one long computation submitted with `--restartable`, the system runs **the same command again**. The job
+- For `batchli run` with items, finished items are the checkpoint, and nothing else is needed.
+- For one long computation submitted with `--retries N`, the system runs **the same command again**. The job
   continues from `$BATCHLI_STATE`, or starts from the beginning if it is empty. It saves its own state, including any
   random generator state.
 - A save goes to a temporary file, then `fsync`, then rename. The previous checkpoint is kept.
@@ -626,11 +628,26 @@ Only the second can be compared with the old version, because a comparison needs
 - **No crash loops.** Jobs that were running when the machine went down are `suspect` (5.5) and return one at a time,
   with their usual caps.
 - **Secrets.** Agents' environments may contain keys. Only an allowed list of variables is stored with a job; others
-  must be named explicitly, and their values are never logged.
+  must be named explicitly. The journal and the orders of jobs contain only their names. The values are in one private
+  file for each run, which is deleted when the run has nothing left to do. `retry` and `rerun` then need them again.
+  A key that is written into the command itself is stored like the rest of the command.
 - The service has a fixed memory budget and protection from the out-of-memory killer.
 - GPU access must not depend on the desktop session: the account may need membership in the group that owns the device.
 - Agent sessions must not share a control group with a terminal tab or with jobs. Whether the service hosts them is open
   (section 14).
+
+- **A full disk must not disarm the service.** Each job reserves the space for its exit record before its program
+  starts. The journal has 16 MiB set aside, which it gives up when the disk is full. Jobs are ended for memory, for disk
+  space or on request even when nothing can be written; only starts wait until the journal works again.
+- **Logs are for agents that debug.** `batchli logs NAME ITEM` shows at most 4 KiB of each output, without overwritten
+  progress bars and repeated lines, the paths for more, and at most ten lines about what the service did to the item.
+- **They also work with grep.** Folders are named after the project, the experiment and the item's text, and each line
+  of a log names its run, item and attempt, so that a match explains itself.
+- **Every action is explained** in the `log` of its run: starts, ends and requests, with who asked, and for jobs that the service
+  ended, the measurements, the limit and the rule that chose them. `<root>/log` has the same without routine starts
+  and ends, for the whole service. Each log has at most two files of 16 MiB. Warnings and
+  errors also go to the system journal with their level; what the service did to save the computer is `critical`, which
+  the system journal writes to disk at once. Routine lines about each job are kept out of the system journal.
 
 ### 8.1 The journal
 
@@ -661,7 +678,8 @@ Jobs on helpers are not judged by this table. Their leases start anew when the m
 
 **Size.** The queue's state is saved as a snapshot from time to time, and replay starts there, so that recovery takes
 less than 10 s with 1,000,000 queued items. Older entries are reduced to the intent and outcome of each completed
-item. Entries carry checksums and a format version; a damaged last entry is cut off. When the reserved space is 80 %
+item. Entries carry checksums and a format version; a damaged last entry is cut off, kept in a file beside the journal, and
+reported. When the reserved space is 80 %
 full, no work is admitted and the human is told, which leaves room to record the jobs that run.
 
 ## 9. Helper computers
@@ -690,7 +708,7 @@ Copying counts as part of the time. Shares count over all computers together, an
 place first.
 
 An item may be larger than the main computer. If the only computer that can hold it is away, the item waits, and `wait`
-and `list` say which computer it is waiting for.
+and `status` say which computer it is waiting for.
 
 ### 9.2 How it works
 
@@ -738,12 +756,12 @@ described in [LATER.md](LATER.md).
 
 One interface for every client: command line, agents and visualizer. It is unprotected: no passwords, tokens or roles.
 It is a Unix socket that only the user's account can open, not a network port, because web pages can often reach local
-ports and `submit` runs any command.
+ports and `run` starts any command.
 
 A message is one `key=value` per line and ends with a blank line. A newline inside a value is escaped.
 
 ```
-submit
+run
 request_id=7f3a
 submitter=agent:42
 project=precious
@@ -764,7 +782,7 @@ start_high=2400
 
 | Verb | Effect |
 |---|---|
-| `submit` | Add a job or a batch of items |
+| `run` | Add a job or a batch of items |
 | `update` | Replace a program's binary |
 | `stop` | Start no more items, save checkpoints and exit; results are kept and work can be continued |
 | `resume` | Continue work that was stopped, held after a trial, expired, or marked as not movable |
@@ -772,17 +790,17 @@ start_high=2400
 | `move` | Move to the top of the project, or run next on the whole machine |
 | `share` | Change a share for a limited time |
 | `wait` | Block until work ends, a number of items is done or a time limit passes, then return a digest |
-| `peek` | Return partial results at once, as a short digest |
-| `list`, `timeline` | Current work; past and planned work |
+| `results` | Return partial results at once, as a short digest |
+| `status`, `timeline` | Current work; past and planned work |
 | `watch` | Current state, then every change |
 
 **Retries are safe.** Every verb that changes something takes a `request_id`. A repeated id returns the first reply with
-`duplicate=1`; the same id with other content is an error. Ids are remembered for 7 days. Without an id, `submit` and
-`update --rerun` with a program and items equal to those of the newest unfinished generation return that generation, and
+`duplicate=1`; the same id with other content is an error. Ids are remembered for 7 days. Without an id, `run` and
+`rerun` with a program and items equal to those of the newest unfinished generation return that generation, and
 `stop` and `kill` on ended work report its state.
 
 **Versions.** Each connection, also to a helper, begins with the protocol version and the list of supported features.
-Incompatible helpers get no work and are shown in `list`.
+Incompatible helpers get no work and are shown in `status`.
 
 **Errors** carry a stable code, a retry hint and a corrected command where possible:
 
@@ -797,7 +815,7 @@ A refusal that protects someone else's work never suggests `--force`. It names t
 
 `retry` is `never`, `now` or a number of seconds. The causes in the digest are those of section 5.5.
 
-**Waiting for something is always explained.** `list` and `wait` show `waiting_for=`: memory, disk, a reservation, a
+**Waiting for something is always explained.** `status` and `wait` show `waiting_for=`: memory, disk, a reservation, a
 trial, an exclusive run, or a named helper.
 
 **Names.** Actions name an id, never a position in a list. The command line also accepts an experiment's name, which
@@ -813,8 +831,8 @@ human allows it. `move` and `share` are meant for humans; every intervention is 
 **For agents.** `wait` has a time limit, because their tool calls do; at the limit it returns a partial digest. The
 digest is short: it groups failures by cause, with one example and one log path for each group. It ends with `next=`,
 one safe next step. News that concerns the agent, such as a failed trial or a killed command, appears once as `notice=`
-in its next reply, because there is no other way to reach it. The commands agents use often, such as `wait` and `peek`,
-start in less than 0.01 s; the timeline is a separate program.
+in its next reply, because there is no other way to reach it. The commands agents use often, such as `wait` and
+`results`, start in less than 0.01 s; the timeline is a separate program.
 
 **Text from jobs is not trusted by terminals.** Control characters and escape sequences are shown escaped.
 
@@ -847,8 +865,8 @@ with their old and new expected finish, and their old places outlined on the tim
 
 **Connection:** a browser cannot open a Unix socket, so `batchli-relay` serves the page and relays messages. It listens
 on the local machine only, uses a random token in its address, and rejects requests from other websites. It relays only
-`list`, `timeline`, `watch`, `peek`, `stop`, `resume`, `kill`, `move` and `share`. Verbs that can start a program of
-the client's choosing, such as `submit` and `update`, are never relayed.
+`status`, `timeline`, `watch`, `results`, `stop`, `resume`, `kill`, `move` and `share`. Verbs that can start a program
+of the client's choosing, such as `run`, `rerun` and `update`, are never relayed.
 
 **Terminal:** `batchli timeline` shows the same plan when the desktop is dead, and every intervention is also available
 from the command line.
@@ -862,7 +880,7 @@ first measurements.
 |---|---|---|
 | Survival | Jobs start a thread per hardware thread, allocate without limit, fill the disk, saturate its speed, fill the process table and `/dev/shm`, ignore `SIGTERM`, and leave children behind, while interactive use grows beyond the reserve and `systemd-oomd` is on | No agent session, desktop process or innocent job dies. In the desktop's group, memory stalls stay under 1 % of the time, and 99 % of wake-ups take less than 0.05 s |
 | Containment | An unsubmitted command allocates without limit, starts background children, and tries to leave its group | Only that session's command dies, and only that session is told |
-| Simplicity | An existing experiment becomes a `batchli map` | Its source is unchanged, and it still runs by hand |
+| Simplicity | An existing experiment becomes a `batchli run` with items | Its source is unchanged, and it still runs by hand |
 | Service torture | `batchlid` is killed, and a power failure that loses unsaved writes is simulated, before and after every write to disk. The reserved space runs out | No job is lost, counted twice or left without a cap |
 | Checkpoint torture | Jobs are killed at random moments and resumed | Deterministic jobs match an uninterrupted run bit for bit |
 | Helpers | Helpers are disconnected, rebooted and filled up at random moments, for less and more than a lease | No item is lost or counted twice, and no `batchli run` job runs twice at once |
@@ -894,15 +912,15 @@ Random numbers come from xoshiro256** seeded through splitmix64, wrapped in one 
    desktop, agents in units of their own, jobs as first victims. A small script logs crashes, memory kills and idle
    cores. After some weeks we know how much is solved without any new program, and what Batchli must add to be worth it.
 1. **Guardian.** First `batchli-contain` (5.4) and the reactions to pressure (5.6), which help before any experiment is
-   changed. Then the service with its journal, hard caps, admission, two share levels, learned memory with
-   retries, the results file, and `run`, `map`, `wait`, `list`, `peek` (counts and scores only), `stop`, `resume` and
-   `kill`. Survival, containment, simplicity and service torture tests.
-2. **Fast iteration.** `update` with trials, generations, comparisons between them in `peek`, `--input`, checkpoints for
-   long computations, reservations.
+   changed. Then the service with its journal, hard caps, admission, two share levels, learned memory with retries, the
+   results file, and `run`, `wait`, `status`, `logs`, `results` (counts and scores only), `stop`, `resume` and `kill`.
+   Survival, containment, simplicity and service torture tests.
+2. **Fast iteration.** `update` with trials, generations, comparisons between them in `results`, `--input`, checkpoints
+   for long computations, reservations.
 3. **Helpers.** Packages, SSH connection, leases, helpers-first placement, helper test. Linux helpers only.
 4. **Visibility.** Terminal timeline, `move` and `share`, then `batchli-view` with interventions and what-if.
 5. **Elasticity.** Control file, changing grants, `batchli-worker`, lending reserved cores, several GPU jobs at once.
-6. **Learning.** Speed-up and memory curves, better predictions, and the predicted range in `peek`.
+6. **Learning.** Speed-up and memory curves, better predictions, and the predicted range in `results`.
 
 [LATER.md](LATER.md) can follow stage 3 when a suitable Mac is at hand. `batchli-core` is pure from stage 1.
 
@@ -922,8 +940,8 @@ Assumed here, not yet confirmed:
 To find out:
 
 - Which existing experiment is converted first, for the simplicity test.
-- **The statistics of `peek`.** Which method gives a range that stays valid under repeated looks, counts unfinished and
-  failed items as unknown, and is still narrow enough to be useful.
+- **The statistics of `results`.** Which method gives a range that stays valid under repeated looks, counts unfinished
+  and failed items as unknown, and is still narrow enough to be useful.
 - Whether half of a submitter's part is right for its newest experiment (6.3).
 - **Total progress of different programs** (6.4): how to add it up, and how to keep that control stable.
 - Whether people read the timeline correctly. To be tested with a few users in stage 4.

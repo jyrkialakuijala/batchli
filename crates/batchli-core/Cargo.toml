@@ -1,0 +1,6 @@
+[package]
+name = "batchli-core"
+description = "The rules of Batchli: parsing, queue state, learning and scheduling. No clock, files, threads or system calls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true

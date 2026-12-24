@@ -1,0 +1,18 @@
+[Unit]
+Description=Batchli, a small batch system for people and AI agents
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+ExecStart=%h/.local/bin/batchlid
+Restart=on-failure
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
+# Jobs are units of their own, so ending the service never ends them.
+KillMode=process
+MemoryMax=2G
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target

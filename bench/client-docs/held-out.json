@@ -1,0 +1,14 @@
+{
+ "h_render": "Render frames 0 to 499 with ./render --frame N, call the work frames, each frame needs one GPU and must end after 90 seconds.",
+ "h_csv": "Each line of jobs.csv is MODEL,RATE. Run ./fit --rate RATE --model MODEL for each line.",
+ "h_pipe": "For every .log file in this directory: sort it, pipe that into uniq -c, and keep the result as counts.txt in the directory that the system keeps for the item.",
+ "h_seeds": "Run ./sim --size S --seed K for sizes 10 and 100, each with seeds 1 to 20.",
+ "h_chain": "When frames has finished, run ./join, and call that work movie.",
+ "h_log": "Frame 250 of frames looks wrong. See what the program printed for item 250.",
+ "h_wait": "Wait for the first 100 results of frames, at most 5 minutes.",
+ "h_fix": "./render had a rare crash, now fixed in place. Let the rest of frames use the fixed program, and keep what is finished.",
+ "h_compare": "Does ./render_fast give equally good results as ./render did in frames? Start what is needed on the same items.",
+ "h_measure": "Measure the speed of ./bench. It uses one processor thread, and nothing may disturb it.",
+ "h_report": "Inside a bash program: tell the system that this item's loss is 0.2 and that it took 500 steps. Write the line of the script.",
+ "h_abandon": "The results so far show that frames is pointless. End it for good."
+}

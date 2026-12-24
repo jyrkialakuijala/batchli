@@ -1,0 +1,12 @@
+# Copy to ~/.config/batchli/config. Every line is optional: without it Batchli uses values that suit the computer.
+# 20G is 20 * 1024^3 bytes, and 20GB is 20 * 10^9 bytes.
+
+# share=90 /home/YOU/most-precious-project   # percent of the pool; all other projects divide the rest
+# pool_memory=80G        # hard caps of all jobs together
+# pool_cpus=28           # processor threads of all jobs together
+# gpus=1                 # jobs that may use a GPU at the same time
+# reserve_memory=12G     # memory that must stay free when a job starts
+# reserve_disk=20G       # below this nothing starts; below a quarter of it, the largest writer is ended
+# log_limit=1G           # the most that one job may write to stdout and stderr
+# first_memory=8G        # cap of a program that has never run
+# other_job_memory=40G   # the largest job of projects without a share of their own

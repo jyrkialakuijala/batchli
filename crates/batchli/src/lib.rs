@@ -1,0 +1,14 @@
+//! The parts of Batchli that touch the computer. All decisions are made in `batchli-core`.
+
+pub mod client;
+pub mod computer;
+pub mod files;
+pub mod job;
+pub mod journal;
+pub mod launcher;
+pub mod log;
+pub mod programs;
+pub mod secrets;
+pub mod server;
+pub mod service;
+pub mod settings;

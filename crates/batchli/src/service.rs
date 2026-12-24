@@ -1,0 +1,1926 @@
+//! The service: it measures, asks `batchli-core` what to do, records it in the journal, and does it.
+//!
+//! Order matters. A start is recorded before it happens, so nothing runs that the journal does not know. An end is
+//! recorded after the output has its final name, so a finished item always has its files.
+
+use crate::files::{at, attempt_folder, item_folder, run_folder, tail, write_whole};
+use crate::job::Order;
+use crate::journal::Journal;
+use crate::launcher::{End, Launch, Launcher, Observation};
+use crate::log::{Level, Log};
+use crate::programs;
+use crate::secrets;
+use batchli_core::digest;
+use batchli_core::event::{read_limits, read_template, Ended, Event, Submission, COLUMN};
+use batchli_core::hash::{hash64, item_seed};
+use batchli_core::items::{check_name, Item, MAX_ITEMS};
+use batchli_core::message::Message;
+use batchli_core::outcome::{classify, Cause, Evidence};
+use batchli_core::report::Reports;
+use batchli_core::schedule::{cap, Config, Measured, Reason, Scheduler};
+use batchli_core::state::{Run, State};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+type Key = (u64, u32);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Use {
+    memory: u64,
+    peak: u64,
+    cpu: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiter {
+    pub run: u64,
+    pub count: Option<u32>,
+    pub deadline: Option<f64>,
+}
+
+#[derive(Debug)]
+pub enum Answer {
+    Now(Message),
+    /// Answer when `waited` says so.
+    Later(Waiter),
+}
+
+/// Measurements that do not depend on jobs.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    pub memory_available: u64,
+    pub disk_free: u64,
+}
+
+pub struct Service<L: Launcher> {
+    pub state: State,
+    pub config: Config,
+    launcher: L,
+    journal: Journal,
+    scheduler: Scheduler,
+    root: PathBuf,
+    boot: String,
+    /// Added to the jobs' PATH, so that they find `batchli report`.
+    tools: Option<PathBuf>,
+    /// Why this service is ending a job.
+    ending: HashMap<Key, Cause>,
+    told: HashSet<Key>,
+    used: HashMap<Key, Use>,
+    waiting: BTreeMap<u64, Reason>,
+    log: Log,
+    /// Jobs that have ended, but whose end could not be written to the journal yet.
+    unwritten: BTreeMap<Key, (Event, String, PathBuf)>,
+    /// Requests to stop that could not be written yet. Nothing starts before they are.
+    holds: Vec<Event>,
+    /// How often in a row a job could not be told to end.
+    deaf: HashMap<Key, u32>,
+    disk_checked: f64,
+}
+
+/// Lines about one run or item in the answer to `logs`. Agents pay for every word they read.
+const HISTORY: usize = 10;
+/// Seconds between looks for the largest writer: it reads whole folders.
+const DISK_PAUSE: f64 = 5.0;
+/// Rounds after which a job that cannot be ended is reported.
+const DEAF: u32 = 20;
+
+/// The bytes that a job has written as text. A file that does not exist is empty.
+fn log_size(folder: &Path) -> u64 {
+    ["stdout", "stderr", "reports"].iter().filter_map(|n| fs::metadata(folder.join(n)).ok()).map(|m| m.len()).sum()
+}
+
+/// The disk space of everything in a folder, without following links.
+fn disk_size(folder: &Path) -> u64 {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => disk_size(&e.path()),
+            Ok(m) => std::os::unix::fs::MetadataExt::blocks(&m) * 512,
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+fn short(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+
+pub fn error(code: &str, problem: impl Into<String>, hint: impl Into<String>) -> Message {
+    Message::new("error").with("error", code).with("problem", problem.into()).with("hint", hint.into())
+}
+
+fn pairs(m: &Message, key: &str) -> Vec<(String, String)> {
+    m.all(key).filter_map(|e| e.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn missing(names: &[String]) -> String {
+    names.iter().map(|n| format!(" --env {n}")).collect()
+}
+
+fn internal(problem: String) -> Message {
+    error("internal", problem, "Look at: journalctl --user -u batchlid")
+}
+
+impl<L: Launcher> Service<L> {
+    pub fn open(root: &Path, config: Config, launcher: L, boot: &str, tools: Option<PathBuf>) -> Result<Self, String> {
+        at(root, fs::create_dir_all(root))?;
+        let (journal, events) = Journal::open(&root.join("journal"))?;
+        let mut state = State::default();
+        for (i, event) in events.iter().enumerate() {
+            state.apply(event).map_err(|e| format!("the journal contradicts itself at event {}: {e}", i + 1))?;
+        }
+        let mut log = Log::open(root);
+        if let Some(notice) = &journal.notice {
+            log.trouble(Level::Error, notice, crate::computer::now());
+        }
+        Ok(Service {
+            state,
+            config,
+            launcher,
+            journal,
+            scheduler: Scheduler::default(),
+            root: root.to_path_buf(),
+            boot: boot.to_string(),
+            tools,
+            ending: HashMap::new(),
+            told: HashSet::new(),
+            used: HashMap::new(),
+            waiting: BTreeMap::new(),
+            log,
+            unwritten: BTreeMap::new(),
+            holds: Vec::new(),
+            deaf: HashMap::new(),
+            disk_checked: f64::NEG_INFINITY,
+        })
+    }
+
+    /// Note in the log that the service has started, and return what was noted.
+    pub fn started(&mut self, version: &str, now: f64) -> Message {
+        let running: usize = self.state.active().map(|r| r.running().len()).sum();
+        let m = Message::new("service_started")
+            .with("version", version)
+            .with("pool_memory", self.config.pool_memory)
+            .with("pool_cpus", self.config.pool_cpus)
+            .with("active_runs", self.state.active().count())
+            .with("running_jobs", running)
+            .with("storage", self.root.display());
+        self.log.add(Level::Info, &m, now);
+        m
+    }
+
+    /// Write a line about a run into its own log and, unless it is routine, into that of the service.
+    fn note(&mut self, run: u64, level: Level, line: &Message, now: f64) {
+        if let Some(r) = self.state.runs.get(&run) {
+            self.log.add_to_run(&run_folder(&self.root, r), level, line, now);
+        }
+        if !["start", "end"].contains(&line.verb.as_str()) {
+            self.log.add(level, line, now);
+        }
+    }
+
+    /// The beginning of a line in the log about one job.
+    fn about(&self, action: &str, (run, item): Key) -> Message {
+        let mut m = Message::new(action).with("run", run);
+        if let Some(r) = self.state.runs.get(&run) {
+            m.push("name", &r.name);
+            m.push("item", short(&r.entries[item as usize].item.text()));
+            m.push("attempt", r.entries[item as usize].attempts);
+        }
+        m
+    }
+
+    /// Write to the journal, then change the state. Nothing that the state refuses reaches the journal.
+    fn record(&mut self, events: &[Event]) -> Result<(), String> {
+        events.iter().try_for_each(|e| self.state.check(e))?;
+        self.journal.append(events)?;
+        events.iter().try_for_each(|e| self.state.apply(e))
+    }
+
+    /// Unit names contain a hash of the storage folder, so that two services never touch each other's jobs.
+    fn unit(&self, run: u64, item: u32, attempt: u32) -> String {
+        let hash = hash64(self.root.as_os_str().as_encoded_bytes()) as u32;
+        format!("batchli-{hash:08x}-r{run}-i{item}-a{attempt}.service")
+    }
+
+    pub fn busy(&self) -> bool {
+        self.state.active().any(|r| r.running().len() > 0)
+    }
+
+    /// One round: collect what ended, end what must end, start what fits.
+    ///
+    /// The computer is protected first: nothing that can fail, such as a journal on a full disk, may keep the service
+    /// from ending jobs. Only starts depend on it.
+    pub fn tick(&mut self, room: Room, now: f64) -> Result<(), String> {
+        let written = self.write_holds().and_then(|()| self.collect(now));
+        self.end_held_runs(now);
+        self.end_long_logs(now);
+        self.relieve_disk(room, now);
+        self.relieve_memory(room, now);
+        secrets::clean(&self.root, |id| self.state.runs.get(&id).is_some_and(|r| !r.secrets.is_empty() && r.unfinished()));
+        if room.disk_free >= self.config.reserve_disk {
+            if let Err(e) = self.journal.set_aside() {
+                self.log.trouble(Level::Warning, &e, now);
+            }
+        }
+        written?;
+
+        let measured = self.measured(room);
+        let decision = self.scheduler.decide(&self.state, &self.config, &measured, now);
+        self.waiting = decision.waiting;
+        let mut events = Vec::new();
+        for s in &decision.start {
+            let attempt = self.state.runs[&s.run].entries[s.item as usize].attempts + 1;
+            events.push(Event::Started { run: s.run, item: s.item, attempt, time: now, cap: s.cap, boot: self.boot.clone() });
+        }
+        self.record(&events)?;
+        for s in &decision.start {
+            let line = self.about("start", (s.run, s.item)).with("cap", s.cap);
+            let line = line.with("memory_available", room.memory_available).with("disk_free", room.disk_free);
+            self.note(s.run, Level::Info, &line, now);
+            if let Err(e) = self.launch(s.run, s.item, s.cap) {
+                self.not_started(s.run, s.item, &e, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn measured(&self, room: Room) -> Measured {
+        let used = self.used.iter().map(|(k, u)| (*k, u.memory)).collect();
+        Measured { memory_available: room.memory_available, disk_free: room.disk_free, used }
+    }
+
+    /// Jobs that still run and that nobody has ended yet.
+    fn can_end(&self, key: Key) -> bool {
+        !self.unwritten.contains_key(&key) && !self.ending.contains_key(&key)
+    }
+
+    /// Whether a job that was ended for this cause has not disappeared yet. Its space must be free before another goes.
+    fn still_ending(&self, cause: Cause) -> bool {
+        self.ending.iter().any(|(k, c)| *c == cause && !self.unwritten.contains_key(k))
+    }
+
+    /// End a job for the sake of the computer, and note why.
+    fn end_for(&mut self, key: Key, cause: Cause, line: &Message, now: f64) {
+        self.note(key.0, Level::Critical, line, now);
+        match self.unit_of(key).and_then(|u| self.launcher.kill(&u)) {
+            Ok(()) => drop(self.ending.insert(key, cause)),
+            // It is tried again in the next round.
+            Err(e) => self.log.trouble(Level::Error, &e, now),
+        }
+    }
+
+    fn relieve_memory(&mut self, room: Room, now: f64) {
+        let measured = self.measured(room);
+        if self.scheduler.relieve(&self.state, &self.config, &measured, now).is_none() || self.still_ending(Cause::NeedsRoom) {
+            return;
+        }
+        let victims: Vec<Key> =
+            self.scheduler.victims(&self.state, &self.config).into_iter().filter(|k| self.can_end(*k)).collect();
+        let Some(&key) = victims.first() else { return };
+        let used = self.used.get(&key).copied().unwrap_or_default();
+        let line = self
+            .about("end_to_free_memory", key)
+            .with("memory_available", room.memory_available)
+            .with("limit", self.config.danger_memory)
+            .with("used", used.memory)
+            .with("candidates", victims.len())
+            .with("rule", "most over its share, then the oldest generation, then the least work lost");
+        self.end_for(key, Cause::NeedsRoom, &line, now);
+    }
+
+    fn running_jobs(&self) -> Vec<(Key, PathBuf)> {
+        let folder = |r: &Run, i: u32| r.attempt(i).map(|a| ((r.id, i), attempt_folder(&self.root, r, i, a.number)));
+        let all = self.state.active().flat_map(|r| r.running().filter_map(move |i| folder(r, i)));
+        all.filter(|(k, _)| self.can_end(*k)).collect()
+    }
+
+    fn end_long_logs(&mut self, now: f64) {
+        for (key, folder) in self.running_jobs() {
+            let size = log_size(&folder);
+            if size > self.config.log_limit {
+                let line = self.about("end_for_log_size", key).with("size", size).with("limit", self.config.log_limit);
+                self.end_for(key, Cause::LogLimit, &line, now);
+            }
+        }
+    }
+
+    /// When the disk is nearly full, end the job that has written the most, one at a time.
+    fn relieve_disk(&mut self, room: Room, now: f64) {
+        let limit = self.config.danger_disk;
+        if room.disk_free >= limit || now - self.disk_checked < DISK_PAUSE || self.still_ending(Cause::DiskShort) {
+            return;
+        }
+        self.disk_checked = now;
+        let sizes: Vec<(u64, Key)> = self.running_jobs().into_iter().map(|(k, f)| (disk_size(&f), k)).collect();
+        // To end jobs that have written little would not help: then something else fills the disk.
+        match sizes.iter().max() {
+            Some(&(size, key)) if size >= (limit / 100).max(1) => {
+                let line = self
+                    .about("end_to_free_disk", key)
+                    .with("disk_free", room.disk_free)
+                    .with("limit", limit)
+                    .with("size", size)
+                    .with("candidates", sizes.len())
+                    .with("rule", "the largest output");
+                self.end_for(key, Cause::DiskShort, &line, now);
+            }
+            _ => self.log.trouble(Level::Critical, "the disk is nearly full, and no job of Batchli is the reason", now),
+        }
+    }
+
+    fn unit_of(&self, (run, item): Key) -> Result<String, String> {
+        let attempt = self.state.runs.get(&run).and_then(|r| r.attempt(item)).ok_or("the job has ended")?;
+        Ok(self.unit(run, item, attempt.number))
+    }
+
+    fn collect(&mut self, now: f64) -> Result<(), String> {
+        let running: Vec<Key> = self.state.active().flat_map(|r| r.running().map(move |i| (r.id, i))).collect();
+        self.used.retain(|k, _| running.contains(k));
+        for key in running {
+            if self.unwritten.contains_key(&key) {
+                continue;
+            }
+            let run = &self.state.runs[&key.0];
+            let Some(attempt) = run.attempt(key.1) else { continue };
+            let folder = attempt_folder(&self.root, run, key.1, attempt.number);
+            let unit = self.unit(key.0, key.1, attempt.number);
+            let rebooted = attempt.boot != self.boot;
+            let end = if rebooted {
+                // Its unit is gone, but it may have finished before the computer went down.
+                End { record: crate::job::Record::read(&folder), ..End::default() }
+            } else {
+                match self.launcher.observe(&unit, &folder) {
+                    Observation::Running { memory, cpu } => {
+                        let u = self.used.entry(key).or_default();
+                        *u = Use { memory, peak: u.peak.max(memory), cpu: u.cpu.max(cpu) };
+                        continue;
+                    }
+                    Observation::Unknown(e) => {
+                        self.log.trouble(Level::Error, &e, now);
+                        continue;
+                    }
+                    Observation::Ended(end) => end,
+                }
+            };
+            let used = self.used.get(&key).copied().unwrap_or_default();
+            match self.ended(run, key.1, &folder, &end, used, rebooted, now) {
+                Ok(event) => drop(self.unwritten.insert(key, (event, unit, folder))),
+                // One job with a problem must not hold up the others.
+                Err(e) => self.log.trouble(Level::Error, &e, now),
+            }
+        }
+        let events: Vec<Event> = self.unwritten.values().map(|(e, _, _)| e.clone()).collect();
+        self.record(&events)?;
+        for (key, (event, unit, folder)) in std::mem::take(&mut self.unwritten) {
+            self.launcher.forget(&unit);
+            self.ending.remove(&key);
+            self.told.remove(&key);
+            self.deaf.remove(&key);
+            self.used.remove(&key);
+            let _ = fs::remove_dir_all(folder.join("tmp"));
+            if let Event::Ended(e) = event {
+                if e.cause == Cause::DiskShort {
+                    // The unfinished output of a failed attempt is what the space was needed from.
+                    let _ = fs::remove_dir_all(folder.join("output.partial"));
+                }
+                let mut line = self.about("end", key).with("cause", e.cause);
+                line.push_some("exit", e.code);
+                let line = line.with("elapsed", e.elapsed).with("cpu", e.cpu).with("peak_memory", e.peak);
+                let line = line.with("run_state", self.state.runs[&key.0].state_name());
+                self.note(key.0, Level::Info, &line, now);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ended(&self, run: &Run, item: u32, folder: &Path, end: &End, used: Use, rebooted: bool, now: f64) -> Result<Event, String> {
+        let attempt = run.attempt(item).ok_or("not running")?;
+        let record = end.record.clone().unwrap_or_default();
+        let ours = self.ending.get(&(run.id, item)).copied().or(run.hold.as_ref().map(|_| Cause::OnRequest));
+        let mut cause = classify(&Evidence {
+            exit: record.exit,
+            memory_kill: end.memory_kill,
+            timed_out: end.timed_out,
+            rebooted,
+            ended_by_us: ours,
+            signalled: record.signal.is_some(),
+        });
+        let mut reports = Reports::default();
+        // The end of a very long log is enough: the last value of a key counts.
+        for name in ["stderr", "reports"] {
+            if let Ok((text, _)) = tail(&folder.join(name), 64 << 20) {
+                reports.add_text(&text);
+            }
+        }
+        if cause == Cause::Ok {
+            let (partial, done) = (folder.join("output.partial"), folder.join("output"));
+            if !done.exists() {
+                if let Err(e) = fs::rename(&partial, &done) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(format!("{}: {e}", partial.display()));
+                    }
+                    // The program removed its own output directory: that is not a finished item.
+                    cause = Cause::Error;
+                }
+            }
+        }
+        // The program's own record says when it ended, also when the service was not there to see it.
+        let ended = fs::metadata(folder.join("exit")).and_then(|m| m.modified()).ok();
+        let ended = ended.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(now, |d| d.as_secs_f64().min(now));
+        Ok(Event::Ended(Box::new(Ended {
+            run: run.id,
+            item,
+            attempt: attempt.number,
+            time: now,
+            cause,
+            code: record.exit.or(record.signal.map(|s| 128 + s)),
+            peak: used.peak.max(record.peak).min(attempt.cap),
+            elapsed: (ended - attempt.started).max(0.0),
+            cpu: used.cpu.max(record.cpu),
+            progress: ["done", "checkpoint"].iter().any(|k| reports.protocol.contains_key(*k)),
+            most: self.config.most(&run.project),
+            values: reports.values,
+        })))
+    }
+
+    /// Runs that were stopped or killed: tell their jobs once. After a restart of the service this happens again.
+    fn end_held_runs(&mut self, now: f64) {
+        let mut todo: Vec<(Key, bool)> = Vec::new();
+        for run in self.state.active() {
+            if let Some(hold) = &run.hold {
+                todo.extend(run.running().map(|i| ((run.id, i), hold.kill)));
+            }
+        }
+        for (key, kill) in todo {
+            self.end_on_request(key, kill, now);
+        }
+    }
+
+    fn end_on_request(&mut self, key: Key, kill: bool, now: f64) {
+        if self.unwritten.contains_key(&key) || !self.told.insert(key) {
+            return;
+        }
+        self.ending.insert(key, Cause::OnRequest);
+        let done = self.unit_of(key).and_then(|u| if kill { self.launcher.kill(&u) } else { self.launcher.stop(&u) });
+        if let Err(e) = done {
+            // It has probably just ended. If not, it is told again in the next round.
+            self.told.remove(&key);
+            let times = self.deaf.entry(key).or_insert(0);
+            *times += 1;
+            if *times == DEAF {
+                let line = self.about("cannot_end", key).with("problem", e);
+                self.note(key.0, Level::Error, &line, now);
+            }
+        }
+    }
+
+    /// Stop or kill a run. The jobs are ended also when the journal cannot be written: that may be the only way to get
+    /// space on the disk again.
+    fn hold(&mut self, run: u64, kill: bool, by: String, reason: String, now: f64) -> Result<(), Message> {
+        let event = Event::Held { run, kill, by, reason, time: now };
+        let Err(e) = self.record(std::slice::from_ref(&event)) else {
+            self.end_held_runs(now);
+            return Ok(());
+        };
+        self.holds.push(event);
+        // A kill also reaches jobs that were only asked to stop.
+        let running: Vec<Key> = self.state.runs[&run].running().map(|i| (run, i)).collect();
+        for key in running {
+            if kill {
+                self.told.remove(&key);
+            }
+            self.end_on_request(key, kill, now);
+        }
+        let problem = format!("the jobs are being ended, but this could not be written down yet: {e}");
+        Err(error("not_recorded", problem, "Free some disk space. Nothing starts until Batchli has written it down"))
+    }
+
+    fn write_holds(&mut self) -> Result<(), String> {
+        if !self.holds.is_empty() {
+            self.record(&self.holds.clone())?;
+            self.holds.clear();
+        }
+        Ok(())
+    }
+
+    fn launch(&mut self, run: u64, item: u32, cap: u64) -> Result<(), String> {
+        let run = &self.state.runs[&run];
+        let attempt = run.attempt(item).ok_or("not started")?.number;
+        let folder = attempt_folder(&self.root, run, item, attempt);
+        let state = item_folder(&self.root, run, item).join("state");
+        let (output, temporary) = (folder.join("output.partial"), folder.join("tmp"));
+        for f in [&state, &output, &temporary] {
+            at(f, fs::create_dir_all(f))?;
+        }
+        let mut command = run.command(item)?;
+        if let (Some(stored), false) = (&run.stored, run.template.is_shell()) {
+            command[0] = stored.clone();
+        }
+        let mut environment = run.environment.clone();
+        let mut set = |key: &str, value: String| {
+            environment.retain(|(k, _)| k != key);
+            environment.push((key.to_string(), value));
+        };
+        let path = |p: &Path| p.display().to_string();
+        set("BATCHLI_JOB", format!("{}/{}", run.name, run.entries[item as usize].item.text()));
+        set("BATCHLI_OUTPUT_DIR", path(&output));
+        set("BATCHLI_STATE", path(&state));
+        set("BATCHLI_REPORTS", path(&folder.join("reports")));
+        set("BATCHLI_SEED", item_seed(&run.entries[item as usize].item.key).to_string());
+        set("TMPDIR", path(&temporary));
+        for key in ["OMP_NUM_THREADS", "RAYON_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "CARGO_BUILD_JOBS"] {
+            set(key, run.limits.cpus.to_string());
+        }
+        if let Some(tools) = &self.tools {
+            let old = run.environment.iter().find(|(k, _)| k == "PATH").map_or("/usr/bin:/bin", |(_, v)| v);
+            set("PATH", format!("{old}:{}", tools.display()));
+        }
+        let secrets = (!run.secrets.is_empty()).then(|| secrets::path(&self.root, run.id));
+        let order = Order { directory: run.directory.clone().into(), command, environment, secrets };
+        write_whole(&folder.join("order"), order.encode().as_bytes(), false)?;
+        let launch = Launch { unit: self.unit(run.id, item, attempt), folder, cap, timeout: run.limits.timeout };
+        self.launcher.start(&launch)
+    }
+
+    fn not_started(&mut self, run: u64, item: u32, problem: &str, now: f64) -> Result<(), String> {
+        let line = self.about("did_not_start", (run, item)).with("problem", problem);
+        self.note(run, Level::Error, &line, now);
+        let r = &self.state.runs[&run];
+        let attempt = r.attempt(item).ok_or("not started")?.number;
+        let folder = attempt_folder(&self.root, r, item, attempt);
+        let _ = fs::write(folder.join("stderr"), format!("batchli: the job did not start: {problem}\n"));
+        let most = self.config.most(&r.project);
+        self.record(&[Event::Ended(Box::new(Ended {
+            run,
+            item,
+            attempt,
+            time: now,
+            cause: Cause::NotStarted,
+            code: None,
+            peak: 0,
+            elapsed: 0.0,
+            cpu: 0.0,
+            progress: false,
+            most,
+            values: BTreeMap::new(),
+        }))])
+    }
+
+    // Requests.
+
+    pub fn handle(&mut self, m: &Message, now: f64) -> Answer {
+        let answer = self.answer(m, now);
+        if ["run", "rerun", "update", "retry", "stop", "resume", "kill"].contains(&m.verb.as_str()) {
+            self.note_request(m, &answer, now);
+        }
+        answer.unwrap_or_else(Answer::Now)
+    }
+
+    /// Who changed what, or tried to.
+    fn note_request(&mut self, m: &Message, answer: &Result<Answer, Message>, now: f64) {
+        let mut line = Message::new("request").with("verb", &m.verb);
+        line.push_some("by", m.get("submitter"));
+        line.push_some("project", m.get("project"));
+        let reply = match answer {
+            Ok(Answer::Now(reply)) | Err(reply) => Some(reply),
+            Ok(Answer::Later(_)) => None,
+        };
+        line.push_some("name", reply.and_then(|r| r.get("name")).or(m.get("name")).map(short));
+        // By its number, so that `logs` finds it.
+        let run = m.get("project").zip(line.get("name")).and_then(|(p, n)| self.state.newest(p, n)).map(|r| r.id);
+        line.push_some("run", run);
+        for key in ["program", "reason"] {
+            line.push_some(key, m.get(key).map(short));
+        }
+        // Not by the name of the option: agents must not learn here how to get around the protection of others' work.
+        line.push_some("overruled_owner", m.get("force"));
+        line.push("result", reply.and_then(|r| r.get("error")).unwrap_or("ok"));
+        match run {
+            Some(run) => self.note(run, Level::Info, &line, now),
+            None => self.log.add(Level::Info, &line, now),
+        }
+    }
+
+    fn answer(&mut self, m: &Message, now: f64) -> Result<Answer, Message> {
+        let bad = |e: String| error("bad_request", e, "The client and the service may have different versions");
+        if m.verb == "status" {
+            return Ok(Answer::Now(digest::status(&self.state, &self.waiting, now)));
+        }
+        if m.verb == "look" {
+            return self.look(m.number("run").map_err(bad)?).map(Answer::Now);
+        }
+        let project = m.need("project").map_err(bad)?.to_string();
+        let by = m.need("submitter").map_err(bad)?.to_string();
+        if m.verb == "run" {
+            return self.submit(m, project, by, now).map(Answer::Now);
+        }
+        let name = m.need("name").map_err(bad)?.to_string();
+        let run = self.find(&project, &name)?.id;
+        match m.verb.as_str() {
+            "results" => Ok(Answer::Now(self.results(run, now))),
+            "wait" => {
+                let count = m.parse("count").map_err(bad)?;
+                let timeout: Option<f64> = m.parse("timeout").map_err(bad)?;
+                Ok(Answer::Later(Waiter { run, count, deadline: timeout.map(|t| now + t) }))
+            }
+            "logs" => self.logs(run, m.get("item")).map(Answer::Now),
+            "stop" | "kill" => {
+                self.may_change(run, &by, m)?;
+                let kill = m.verb == "kill";
+                if !self.state.runs[&run].ended() {
+                    let reason = m.get("reason").unwrap_or("").to_string();
+                    self.hold(run, kill, by, reason, now)?;
+                }
+                Ok(Answer::Now(self.results(run, now)))
+            }
+            "resume" => {
+                self.may_change(run, &by, m)?;
+                self.not_ended_by_human(run, &by)?;
+                if self.state.runs[&run].killed() && by != "human" {
+                    let hint = format!("To start again from the beginning: batchli rerun {name}");
+                    return Err(error("killed", format!("{name} was killed, which is for good"), hint));
+                }
+                let r = &self.state.runs[&run];
+                if !r.secrets.is_empty() && r.killed() && r.waiting() > 0 {
+                    // Only a human gets here. The values were deleted when the run was killed.
+                    let hint = format!("batchli rerun {name}{}", missing(&r.secrets));
+                    return Err(error("needs_env", "the values given with --env were deleted".to_string(), hint));
+                }
+                if self.state.runs[&run].hold.is_some() {
+                    if !self.state.runs[&run].ended() {
+                        return Err(error("stopping", format!("{name} is still stopping"), format!("Try again after: batchli wait {name}")));
+                    }
+                    self.record(&[Event::Resumed { run, by, time: now }]).map_err(internal)?;
+                }
+                Ok(Answer::Now(self.results(run, now)))
+            }
+            "retry" => {
+                self.may_change(run, &by, m)?;
+                self.not_ended_by_human(run, &by)?;
+                let r = &self.state.runs[&run];
+                if r.failed > 0 {
+                    let hint = format!("batchli retry {name} --failed");
+                    let values = self.secrets_of(r, m, &hint)?;
+                    secrets::write(&self.root, run, &values).map_err(internal)?;
+                    self.record(&[Event::Retried { run, by, time: now }]).map_err(internal)?;
+                }
+                Ok(Answer::Now(self.results(run, now)))
+            }
+            "update" => {
+                self.may_change(run, &by, m)?;
+                self.not_ended_by_human(run, &by)?;
+                let program = self.absolute(run, m).map_err(bad)?.ok_or_else(|| bad("program= is missing".into()))?;
+                let r = &self.state.runs[&run];
+                let mut template = r.template.clone();
+                let hint = "Submit the changed command with: batchli run";
+                template.replace_program(&program).map_err(|e| error("shell_line", e, hint))?;
+                let copy = self.copy(&program, &r.directory, &r.environment)?;
+                let event = Event::Updated { run, by, program, stored: copy.stored, hash: copy.hash, time: now };
+                self.record(&[event]).map_err(internal)?;
+                Ok(Answer::Now(self.results(run, now)))
+            }
+            "rerun" => {
+                self.not_ended_by_human(run, &by)?;
+                let program = self.absolute(run, m).map_err(bad)?;
+                let r = &self.state.runs[&run];
+                self.same_owner(r, &by)?;
+                let mut template = r.template.clone();
+                if let Some(program) = &program {
+                    let hint = "Submit the changed command with: batchli run";
+                    template.replace_program(program).map_err(|e| error("shell_line", e, hint))?;
+                }
+                let copy = match template.program() {
+                    Some(p) => self.copy(p, &r.directory, &r.environment)?,
+                    None => programs::Program::default(),
+                };
+                let values = self.secrets_of(r, m, &format!("batchli rerun {name}"))?;
+                let items = if r.has_items { r.entries.iter().map(|e| e.item.columns.clone()).collect() } else { vec![] };
+                let submission = Submission {
+                    run: self.state.next_id(),
+                    project,
+                    name,
+                    submitter: by,
+                    directory: r.directory.clone(),
+                    template,
+                    stored: copy.stored,
+                    hash: copy.hash,
+                    items,
+                    limits: r.limits.clone(),
+                    after: vec![],
+                    environment: r.environment.clone(),
+                    secrets: values.iter().map(|(k, _)| k.clone()).collect(),
+                    time: now,
+                };
+                self.add(submission, &values, now).map(Answer::Now)
+            }
+            other => Err(bad(format!("unknown request {other:?}"))),
+        }
+    }
+
+    /// The program of an update as an absolute path: the run may have been submitted from another directory.
+    fn absolute(&self, run: u64, m: &Message) -> Result<Option<String>, String> {
+        let Some(program) = m.get("program") else { return Ok(None) };
+        let directory = m.need("directory")?;
+        if !program.contains('/') || directory == self.state.runs[&run].directory {
+            return Ok(Some(program.to_string()));
+        }
+        Ok(Some(Path::new(directory).join(program).display().to_string()))
+    }
+
+    fn copy(&self, program: &str, directory: &str, environment: &[(String, String)]) -> Result<programs::Program, Message> {
+        let search = environment.iter().find(|(k, _)| k == "PATH").map_or("/usr/bin:/bin", |(_, v)| v);
+        programs::store(&self.root, program, Path::new(directory), search)
+            .map_err(|e| error("program", e, "Build the program first, and check its path"))
+    }
+
+    fn find(&self, project: &str, name: &str) -> Result<&Run, Message> {
+        if let Some(run) = self.state.newest(project, name) {
+            return Ok(run);
+        }
+        let mut elsewhere: Vec<&str> = self.state.runs.values().filter(|r| r.name == name).map(|r| r.project.as_str()).collect();
+        elsewhere.dedup();
+        let hint = match elsewhere.last() {
+            Some(other) => format!("There is one in another project. First: cd {}", batchli_core::items::quote(other)),
+            None => "See the names with: batchli status".into(),
+        };
+        Err(error("no_such_name", format!("there is no run {name:?} in the project {project}"), hint))
+    }
+
+    fn same_owner(&self, run: &Run, by: &str) -> Result<(), Message> {
+        if by == "human" || run.submitter == by || run.ended() {
+            return Ok(());
+        }
+        // No mention of --force: a refusal that protects somebody else's work must not teach how to get around it.
+        let hint = "Use another --name for your own work, or ask the human";
+        Err(error("not_yours", format!("{} belongs to {}", run.name, run.submitter), hint))
+    }
+
+    fn may_change(&self, run: u64, by: &str, m: &Message) -> Result<(), Message> {
+        if m.get("force") == Some("1") {
+            return Ok(());
+        }
+        self.same_owner(&self.state.runs[&run], by)
+    }
+
+    fn not_ended_by_human(&self, run: u64, by: &str) -> Result<(), Message> {
+        let run = &self.state.runs[&run];
+        match &run.hold {
+            Some(hold) if hold.by == "human" && by != "human" => {
+                let reason = if hold.reason.is_empty() { String::new() } else { format!(": {}", hold.reason) };
+                let problem = format!("a human ended {}{reason}", run.name);
+                Err(error("ended_by_human", problem, "Do not submit it again. Ask the human"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn submit(&mut self, m: &Message, project: String, by: String, now: f64) -> Result<Message, Message> {
+        let bad = |e: String| error("bad_request", e, "The client and the service may have different versions");
+        let template = read_template(m).map_err(bad)?;
+        let limits = read_limits(m).map_err(bad)?;
+        let directory = m.need("directory").map_err(bad)?.to_string();
+        let name = m.get("name").map_or_else(|| template.name(), str::to_string);
+        check_name(&name).map_err(bad)?;
+        let items: Vec<Vec<String>> = m.all("item").map(|i| i.split(COLUMN).map(str::to_string).collect()).collect();
+        for (i, columns) in items.iter().enumerate() {
+            let item = Item { columns: columns.clone(), key: String::new() };
+            template.fill(&item, i + 1).map_err(|e| error("item", e, "Check the items with: batchli run --dry-run"))?;
+        }
+        self.fits(&limits, &project)?;
+        let waiting: usize = self.state.active().filter(|r| r.project == project).map(Run::waiting).sum();
+        if waiting + items.len() > MAX_ITEMS {
+            let problem = format!("the project has {waiting} waiting items, and the limit is {MAX_ITEMS}");
+            return Err(error("too_many_items", problem, "Wait for some of them, or stop old runs"));
+        }
+        let (environment, values) = (pairs(m, "env"), pairs(m, "secret"));
+        let mut after = Vec::new();
+        for other in m.all("after") {
+            after.push(self.find(&project, other)?.id);
+        }
+        let copy = match template.program() {
+            Some(program) => self.copy(program, &directory, &environment)?,
+            None => programs::Program::default(),
+        };
+
+        if let Some(old) = self.state.newest(&project, &name) {
+            let id = old.id;
+            self.not_ended_by_human(id, &by)?;
+            self.same_owner(old, &by)?;
+            let same = old.template == template && old.directory == directory && old.has_items != items.is_empty();
+            if same && !old.ended() && old.hold.is_none() {
+                let before = old.entries.len();
+                let changed = old.hash != copy.hash;
+                if old.has_items {
+                    let have: HashSet<String> = old.entries.iter().map(|e| e.item.text()).collect();
+                    if items.iter().any(|i| !have.contains(&i.join(" "))) {
+                        self.record(&[Event::Extended { run: id, by, items, time: now }]).map_err(internal)?;
+                    }
+                }
+                let mut reply = self.submitted(id, now);
+                reply.push("attached", 1);
+                reply.push("added_items", self.state.runs[&id].entries.len() - before);
+                if changed {
+                    let notice = format!(
+                        "The program has changed, but the running work still uses the old one. A fix: batchli update {name} \
+                         --program PROGRAM. A version to compare: batchli rerun {name}"
+                    );
+                    reply.push("notice", notice);
+                }
+                return Ok(reply);
+            }
+        }
+        let submission = Submission {
+            run: self.state.next_id(),
+            project,
+            name,
+            submitter: by,
+            directory,
+            template,
+            stored: copy.stored,
+            hash: copy.hash,
+            items,
+            limits,
+            after,
+            environment,
+            secrets: values.iter().map(|(k, _)| k.clone()).collect(),
+            time: now,
+        };
+        self.add(submission, &values, now)
+    }
+
+    fn fits(&self, limits: &batchli_core::arguments::Limits, project: &str) -> Result<(), Message> {
+        let most = self.config.most(project);
+        let too_large = |what: &str, asked: u64, have: u64, option: &str| {
+            let problem = format!("{asked} {what} asked for, but a job of this project may use at most {have}");
+            Err(error("too_large", problem, format!("Ask for less with {option}, or ask the human")))
+        };
+        match limits.memory {
+            Some(memory) if memory > most => return too_large("bytes of memory", memory, most, "--mem"),
+            _ => {}
+        }
+        if limits.cpus > self.config.pool_cpus {
+            return too_large("cpus", limits.cpus.into(), self.config.pool_cpus.into(), "--cpus");
+        }
+        if limits.gpus > self.config.gpus {
+            return too_large("gpus", limits.gpus.into(), self.config.gpus.into(), "--gpus");
+        }
+        Ok(())
+    }
+
+    /// The values of `--env` for work that starts again: those given now, and otherwise those still kept.
+    fn secrets_of(&self, run: &Run, m: &Message, command: &str) -> Result<secrets::Values, Message> {
+        let mut values = pairs(m, "secret");
+        let kept = secrets::read(&secrets::path(&self.root, run.id)).unwrap_or_default();
+        let new: HashSet<String> = values.iter().map(|(k, _)| k.clone()).collect();
+        values.extend(kept.into_iter().filter(|(k, _)| !new.contains(k)));
+        let lost: Vec<String> = run.secrets.iter().filter(|n| !values.iter().any(|(k, _)| k == *n)).cloned().collect();
+        if lost.is_empty() {
+            return Ok(values);
+        }
+        let problem = format!("the values of {} were deleted when the run ended", lost.join(", "));
+        Err(error("needs_env", problem, format!("Give them again: {command}{}", missing(&lost))))
+    }
+
+    fn add(&mut self, submission: Submission, values: &[(String, String)], now: f64) -> Result<Message, Message> {
+        let id = submission.run;
+        // Before the journal: a run in the journal must have its values. A file without a run is deleted.
+        secrets::write(&self.root, id, values).map_err(internal)?;
+        self.record(&[Event::Submitted(Box::new(submission))]).map_err(internal)?;
+        Ok(self.submitted(id, now))
+    }
+
+    fn submitted(&self, id: u64, now: f64) -> Message {
+        let run = &self.state.runs[&id];
+        let digest = digest::results(&self.state, run, None, now);
+        let mut m = Message::new("submitted").with("run", id).with("name", &run.name).with("generation", run.generation);
+        m.push("state", run.state_name());
+        if run.has_items {
+            m.push("total", run.entries.len());
+        }
+        if let Some(item) = run.first_waiting() {
+            m.push("memory_cap", cap(&self.state, &self.config, run, item));
+        }
+        m.push("next", digest.get("next").unwrap_or("batchli status"));
+        m
+    }
+
+    fn results(&self, id: u64, now: f64) -> Message {
+        let run = &self.state.runs[&id];
+        let mut m = digest::results(&self.state, run, self.waiting.get(&id).copied(), now);
+        if run.has_items {
+            let folder = run_folder(&self.root, run);
+            let path = folder.join("results.tsv");
+            let written = fs::create_dir_all(&folder)
+                .map_err(|e| e.to_string())
+                .and_then(|()| write_whole(&path, digest::table(run).as_bytes(), false));
+            match written {
+                // Before `next`, which is always last.
+                Ok(()) => m.fields.insert(m.fields.len() - 1, ("rows".into(), path.display().to_string())),
+                Err(e) => m.fields.insert(m.fields.len() - 1, ("notice".into(), format!("no table was written: {e}"))),
+            }
+        }
+        m
+    }
+
+    fn logs(&self, id: u64, item: Option<&str>) -> Result<Message, Message> {
+        let run = &self.state.runs[&id];
+        let index = match item {
+            Some(text) => run.find_item(text).ok_or_else(|| {
+                let hint = format!("The first item is {:?}. All are in the table of: batchli results {}", run.entries[0].item.text(), run.name);
+                error("no_such_item", format!("{} has no item {text:?}", run.name), hint)
+            })?,
+            None if !run.has_items => 0,
+            None => {
+                let mut m = Message::new("logs");
+                self.push_history(&mut m, id, None);
+                // The most useful item to look at next is one that failed.
+                let failed = run.entries.iter().find(|e| matches!(e.status, batchli_core::state::Status::Failed(_)));
+                let item = failed.unwrap_or(&run.entries[0]).item.text();
+                m.push("next", format!("batchli logs {} {}", run.name, batchli_core::items::quote(&item)));
+                return Ok(m);
+            }
+        };
+        let entry = &run.entries[index as usize];
+        if entry.attempts == 0 {
+            return Err(error("not_started", "this item has not started yet", format!("batchli wait {} --timeout 9m", run.name)));
+        }
+        let folder = attempt_folder(&self.root, run, index, entry.attempts);
+        let output = folder.join(if folder.join("output").exists() { "output" } else { "output.partial" });
+        let mut m = Message::new("logs").with("folder", folder.display()).with("output", output.display());
+        m.push("attempt", entry.attempts);
+        if let (Some(last), None) = (&entry.last, run.attempt(index)) {
+            m.push("cause", last.cause);
+            m.push_some("exit", last.code);
+            if last.cause == Cause::MemoryCap {
+                m.push("peak_memory", last.peak);
+            }
+        }
+        for attempt in (1..entry.attempts).rev().take(3) {
+            m.push("earlier_attempt", attempt_folder(&self.root, run, index, attempt).display());
+        }
+        self.push_history(&mut m, id, Some(&short(&entry.item.text())));
+        Ok(m)
+    }
+
+    fn push_history(&self, m: &mut Message, run: u64, item: Option<&str>) {
+        let (lines, omitted) = Log::history(&run_folder(&self.root, &self.state.runs[&run]), item, HISTORY);
+        if omitted > 0 {
+            m.push("history_omitted", omitted);
+        }
+        lines.iter().for_each(|l| m.push("history", l));
+        m.push("log", run_folder(&self.root, &self.state.runs[&run]).join("log").display());
+    }
+
+    /// For a client that shows the output of a single command while it runs.
+    fn look(&self, id: u64) -> Result<Message, Message> {
+        let run = self.state.runs.get(&id).ok_or_else(|| error("no_such_run", format!("there is no run {id}"), "batchli status"))?;
+        let entry = &run.entries[0];
+        let mut m = Message::new("look").with("state", run.state_name()).with("ended", u8::from(run.ended()));
+        if entry.attempts > 0 {
+            m.push("folder", attempt_folder(&self.root, run, 0, entry.attempts).display());
+        }
+        if let Some(reason) = self.waiting.get(&id).filter(|_| run.running().len() == 0) {
+            m.push("waiting_for", reason.text());
+        }
+        if run.ended() {
+            m.push_some("cause", entry.last.as_ref().map(|l| l.cause));
+            m.push_some("exit", entry.last.as_ref().and_then(|l| l.code));
+        }
+        Ok(m)
+    }
+
+    /// The answer for a waiting client, once there is one.
+    pub fn waited(&self, w: &Waiter, now: f64) -> Option<Message> {
+        let run = self.state.runs.get(&w.run)?;
+        let enough = w.count.is_some_and(|c| run.done >= c);
+        // What waits for a run that was killed would wait forever.
+        let stuck = run.running().len() == 0 && self.state.blocker(run).is_some_and(|b| b.hold.is_some() && b.ended());
+        let late = w.deadline.is_some_and(|d| now >= d);
+        if !(run.ended() || enough || stuck || late) {
+            return None;
+        }
+        let mut m = self.results(w.run, now);
+        if late && !run.ended() && !enough {
+            m.fields.insert(0, ("time_limit_reached".into(), "1".into()));
+        } else if !run.ended() && enough {
+            m.fields.insert(0, ("count_reached".into(), "1".into()));
+        }
+        Some(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::testing::Folder;
+    use crate::job::Record;
+    use batchli_core::arguments::Limits;
+    use batchli_core::event::{push_limits, push_template};
+    use batchli_core::items::Template;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const G: u64 = 1 << 30;
+
+    /// A computer that does what the test says.
+    #[derive(Default)]
+    struct World {
+        started: Vec<Launch>,
+        ended: HashMap<String, End>,
+        memory: HashMap<String, u64>,
+        stopped: Vec<String>,
+        killed: Vec<String>,
+        forgotten: Vec<String>,
+        refuse: bool,
+        /// systemd does not answer.
+        silent: bool,
+        /// Jobs cannot be ended.
+        deaf: bool,
+    }
+    #[derive(Clone, Default)]
+    struct Fake(Rc<RefCell<World>>);
+
+    impl Launcher for Fake {
+        fn start(&mut self, launch: &Launch) -> Result<(), String> {
+            let mut w = self.0.borrow_mut();
+            if w.refuse {
+                return Err("no room".into());
+            }
+            w.started.push(launch.clone());
+            Ok(())
+        }
+        fn observe(&mut self, unit: &str, _: &Path) -> Observation {
+            let w = self.0.borrow();
+            if w.silent {
+                return Observation::Unknown("no answer".into());
+            }
+            match w.ended.get(unit) {
+                Some(end) => Observation::Ended(end.clone()),
+                None if w.started.iter().any(|l| l.unit == unit) => {
+                    Observation::Running { memory: w.memory.get(unit).copied().unwrap_or(0), cpu: 1.0 }
+                }
+                None => Observation::Ended(End::default()),
+            }
+        }
+        fn stop(&mut self, unit: &str) -> Result<(), String> {
+            self.0.borrow_mut().stopped.push(unit.into());
+            Ok(())
+        }
+        fn kill(&mut self, unit: &str) -> Result<(), String> {
+            let mut w = self.0.borrow_mut();
+            if w.deaf {
+                return Err("it does not hear".into());
+            }
+            w.killed.push(unit.into());
+            Ok(())
+        }
+        fn forget(&mut self, unit: &str) {
+            self.0.borrow_mut().forgotten.push(unit.into());
+        }
+    }
+
+    struct Bench {
+        folder: Folder,
+        fake: Fake,
+        service: Service<Fake>,
+        now: f64,
+    }
+
+    fn config() -> Config {
+        Config { first_memory: G, ..Config::for_computer(100 * G, 10, 1) }
+    }
+    const ROOM: Room = Room { memory_available: 100 << 30, disk_free: 1 << 40 };
+
+    impl Bench {
+        fn new() -> Self {
+            let (folder, fake) = (Folder::new(), Fake::default());
+            let service = Service::open(&folder.0.join("s"), config(), fake.clone(), "boot1", None).unwrap();
+            Bench { folder, fake, service, now: 1000.0 }
+        }
+        fn restart(&mut self, boot: &str) {
+            self.service = Service::open(&self.folder.0.join("s"), config(), self.fake.clone(), boot, None).unwrap();
+        }
+        fn tick(&mut self) {
+            self.now += 1.0;
+            self.service.tick(ROOM, self.now).unwrap();
+        }
+        fn ask(&mut self, m: Message) -> Message {
+            match self.service.handle(&m, self.now) {
+                Answer::Now(m) => m,
+                Answer::Later(w) => panic!("{w:?}"),
+            }
+        }
+        fn verb(&mut self, verb: &str, name: &str, by: &str) -> Message {
+            self.ask(request(verb, by).with("name", name))
+        }
+        /// The units that were started and have not ended, oldest first.
+        fn running(&self) -> Vec<Launch> {
+            let w = self.fake.0.borrow();
+            w.started.iter().filter(|l| !w.ended.contains_key(&l.unit)).cloned().collect()
+        }
+        fn end(&self, launch: &Launch, end: End) {
+            self.fake.0.borrow_mut().ended.insert(launch.unit.clone(), end);
+        }
+        fn exit(&self, launch: &Launch, code: i32) {
+            let record = Record { exit: Some(code), cpu: 2.0, peak: 1000, ..Record::default() };
+            self.end(launch, End { record: Some(record), ..End::default() });
+        }
+        fn finish_all(&mut self) {
+            for _ in 0..1000 {
+                self.tick();
+                let running = self.running();
+                if running.is_empty() {
+                    return;
+                }
+                running.iter().for_each(|l| self.exit(l, 0));
+            }
+            panic!("the work does not end");
+        }
+    }
+
+    impl Bench {
+        fn log(&self) -> String {
+            fs::read_to_string(self.folder.0.join("s/log")).unwrap()
+        }
+        /// The log in the folder of a run.
+        fn run_log(&self, run: u64) -> String {
+            fs::read_to_string(run_folder(&self.folder.0.join("s"), &self.service.state.runs[&run]).join("log")).unwrap()
+        }
+        fn journal(&self) -> String {
+            fs::read_to_string(self.folder.0.join("s/journal")).unwrap()
+        }
+        fn killed(&self) -> usize {
+            self.fake.0.borrow().killed.len()
+        }
+        fn tick_with(&mut self, room: Room) -> Result<(), String> {
+            self.now += 10.0;
+            self.service.tick(room, self.now)
+        }
+        /// As on a full disk whose reserve is used up: every write to the journal fails.
+        fn break_journal(&mut self) {
+            self.service.journal.fail(true);
+        }
+    }
+    const NO_DISK: Room = Room { disk_free: 0, ..ROOM };
+    const NO_MEMORY: Room = Room { memory_available: 0, ..ROOM };
+
+    #[test]
+    fn a_log_without_end_is_ended() {
+        let mut b = Bench::new();
+        b.service.config.log_limit = 1000;
+        b.ask(run("x", &["a", "b"]));
+        b.tick();
+        let jobs = b.running();
+        fs::write(jobs[0].folder.join("stdout"), vec![b'x'; 600]).unwrap();
+        fs::write(jobs[0].folder.join("stderr"), vec![b'x'; 600]).unwrap();
+        fs::write(jobs[1].folder.join("stderr"), vec![b'x'; 900]).unwrap();
+        b.tick();
+        b.tick();
+        assert_eq!(b.fake.0.borrow().killed, [jobs[0].unit.clone()], "once, and only the one");
+        b.end(&jobs[0], End::default());
+        b.exit(&jobs[1], 0);
+        b.tick();
+        b.tick();
+        let m = b.verb("results", "x", "agent:1");
+        has(&m, "failed_log_limit", "1");
+        has(&m, "done", "1");
+        assert!(b.log().contains("critical\tend_for_log_size\trun=1\tname=x"));
+        assert!(b.log().contains("size=1200\tlimit=1000"));
+    }
+
+    #[test]
+    fn a_full_disk_ends_the_largest_writer() {
+        let mut b = Bench::new();
+        b.service.config.danger_disk = 100_000;
+        b.ask(run("x", &["a", "b", "c"]));
+        b.tick();
+        let jobs = b.running();
+        fs::write(jobs[0].folder.join("stdout"), vec![1; 10_000]).unwrap();
+        fs::create_dir(jobs[1].folder.join("output.partial/deep")).unwrap();
+        fs::write(jobs[1].folder.join("output.partial/deep/f"), vec![1; 90_000]).unwrap();
+        b.tick_with(NO_DISK).unwrap();
+        b.tick_with(NO_DISK).unwrap();
+        assert_eq!(b.fake.0.borrow().killed, [jobs[1].unit.clone()], "the next one only after this one has gone");
+        b.end(&jobs[1], End::default());
+        b.tick_with(NO_DISK).unwrap();
+        assert!(!jobs[1].folder.join("output.partial").exists(), "its space is free again");
+        assert_eq!(b.fake.0.borrow().killed.len(), 2, "still full, so the second largest");
+        b.end(&jobs[0], End::default());
+        b.exit(&jobs[2], 0);
+        b.tick();
+        has(&b.verb("results", "x", "agent:1"), "failed_disk", "2");
+        assert!(b.log().contains("end_to_free_disk") && b.log().contains("disk_free=0\tlimit=100000"));
+    }
+
+    #[test]
+    fn jobs_are_not_ended_when_others_fill_the_disk() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        for _ in 0..20 {
+            b.tick_with(NO_DISK).unwrap();
+        }
+        assert_eq!(b.killed(), 0);
+        assert_eq!(b.log().matches("no job of Batchli is the reason").count(), 1);
+    }
+
+    #[test]
+    fn memory_is_freed_although_nothing_can_be_written() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b", "c"]));
+        b.tick();
+        b.break_journal();
+        // One job has ended, which cannot be recorded.
+        b.exit(&b.running()[0], 0);
+        assert!(b.tick_with(NO_MEMORY).is_err());
+        assert_eq!(b.killed(), 1);
+        let first = b.fake.0.borrow().killed[0].clone();
+        b.fake.0.borrow_mut().ended.insert(first.clone(), End::default());
+        assert!(b.tick_with(NO_MEMORY).is_err());
+        assert_eq!(b.killed(), 2);
+        assert_ne!(b.fake.0.borrow().killed[1], first, "not the one that has already gone");
+        // Once there is space again, everything is recorded and continues.
+        b.service.journal.fail(false);
+        b.end(&b.running()[0], End::default());
+        b.now += 1000.0;
+        b.finish_all();
+        let m = b.verb("results", "x", "agent:1");
+        has(&m, "done", "3");
+        has(&m, "state", "done");
+        b.restart("boot1");
+        has(&b.verb("results", "x", "agent:1"), "done", "3");
+    }
+
+    #[test]
+    fn kill_works_although_nothing_can_be_written() {
+        for verb in ["kill", "stop"] {
+            let mut b = Bench::new();
+            b.ask(run("x", &["a", "b", "c"]));
+            b.tick();
+            b.break_journal();
+            has(&b.verb(verb, "x", "agent:1"), "error", "not_recorded");
+            let told = if verb == "kill" { b.killed() } else { b.fake.0.borrow().stopped.len() };
+            assert_eq!(told, 3);
+            b.running().iter().for_each(|l| b.end(l, End::default()));
+            assert!(b.tick_with(ROOM).is_err());
+            assert!(b.tick_with(ROOM).is_err());
+            b.service.journal.fail(false);
+            b.tick();
+            b.tick();
+            assert_eq!(b.fake.0.borrow().started.len(), 3, "nothing started again");
+            has(&b.verb("results", "x", "agent:1"), "state", if verb == "kill" { "killed" } else { "stopped" });
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_job_keeps_its_time_until_it_can_be_written() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        b.break_journal();
+        b.exit(&b.running()[0], 0);
+        assert!(b.tick_with(ROOM).is_err());
+        let ended = b.now;
+        for _ in 0..10 {
+            assert!(b.tick_with(ROOM).is_err());
+        }
+        b.service.journal.fail(false);
+        b.tick();
+        assert_eq!(b.service.state.runs[&1].entries[0].last.as_ref().unwrap().time, ended);
+    }
+
+    #[test]
+    fn values_of_env_are_in_no_lasting_file() {
+        let mut b = Bench::new();
+        let with = |m: Message| m.with("secret", "TOKEN=hush-hush").with("env", "LANG=C");
+        b.ask(with(run("x", &["a", "b"])));
+        b.tick();
+        let l = b.running();
+        let order = Order::decode(&fs::read_to_string(l[0].folder.join("order")).unwrap()).unwrap();
+        let file = order.secrets.unwrap();
+        assert_eq!(secrets::read(&file).unwrap(), [("TOKEN".to_string(), "hush-hush".to_string())]);
+        assert!(b.journal().contains("secret=TOKEN"));
+        // A restart of the service in between changes nothing.
+        b.restart("boot1");
+        b.exit(&l[0], 0);
+        b.tick();
+        assert!(file.exists(), "one item still needs it");
+        b.exit(&l[1], 1);
+        b.tick();
+        assert!(!file.exists());
+        fn search(folder: &Path) -> bool {
+            fs::read_dir(folder).unwrap().flatten().any(|e| {
+                if e.path().is_dir() { search(&e.path()) } else { String::from_utf8_lossy(&fs::read(e.path()).unwrap()).contains("hush") }
+            })
+        }
+        assert!(!search(&b.folder.0));
+        // To repeat it, the value is needed again.
+        for (verb, command) in [("retry", "batchli retry x --failed --env TOKEN"), ("rerun", "batchli rerun x --env TOKEN")] {
+            let m = b.verb(verb, "x", "agent:1");
+            has(&m, "error", "needs_env");
+            assert!(m.get("hint").unwrap().ends_with(command));
+        }
+        let m = b.ask(request("retry", "agent:1").with("name", "x").with("secret", "TOKEN=new"));
+        assert_eq!(m.get("error"), None);
+        assert_eq!(secrets::read(&file).unwrap()[0].1, "new");
+        b.finish_all();
+        has(&b.verb("results", "x", "agent:1"), "state", "done");
+        assert!(!file.exists() && !b.log().contains("hush"));
+    }
+
+    #[test]
+    fn a_stopped_run_keeps_its_values_and_a_killed_one_does_not() {
+        for (verb, kept) in [("stop", true), ("kill", false)] {
+            let mut b = Bench::new();
+            b.ask(run("x", &["a"]).with("secret", "TOKEN=t"));
+            b.tick();
+            b.verb(verb, "x", "human");
+            b.running().iter().for_each(|l| b.end(l, End::default()));
+            b.tick();
+            assert_eq!(secrets::path(&b.folder.0.join("s"), 1).exists(), kept, "{verb}");
+            let m = b.verb("resume", "x", "human");
+            assert_eq!(m.get("error"), if kept { None } else { Some("needs_env") });
+        }
+    }
+
+    #[test]
+    fn the_log_tells_who_changed_what() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.ask(run("x", &["b"]));
+        b.verb("stop", "x", "agent:2");
+        b.ask(request("stop", "agent:2").with("name", "x").with("force", 1).with("reason", "in the way"));
+        b.verb("results", "x", "agent:3");
+        let log = b.log();
+        for part in ["verb=run\tby=agent:1\tproject=/p\tname=x", "by=agent:2\tproject=/p\tname=x\trun=1\tresult=not_yours", "reason=in the way\toverruled_owner=1\tresult=ok"] {
+            assert!(log.contains(part), "{part} in {log}");
+        }
+        assert!(!log.contains("agent:3"), "reading changes nothing");
+        assert!(!log.contains("force") && !b.run_log(1).contains("force"));
+        assert!(b.journal().contains("extended\trun=1\tby=agent:1"));
+    }
+
+    #[test]
+    fn an_agent_finds_out_why_with_grep_alone() {
+        let mut b = Bench::new();
+        b.ask(run("sweep", &["seed=1", "seed=2"]));
+        b.tick();
+        for l in b.running() {
+            let bad = l.folder.to_str().unwrap().contains("seed=2");
+            fs::write(l.folder.join("stderr"), if bad { "Traceback: bad shape\n" } else { "fine\n" }).unwrap();
+            b.exit(&l, i32::from(bad));
+        }
+        b.tick();
+        let grep = |pattern: &str| {
+            let out = std::process::Command::new("grep").args(["-rn", pattern, "projects"]).current_dir(b.folder.0.join("s")).output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        // The output says by its path where it comes from.
+        let found = grep("Traceback");
+        assert!(found.starts_with("projects/p-") && found.contains("/sweep/g1/seed=2/a1/stderr:1:"), "{found}");
+        // A line about an end says by itself which item it was, and why.
+        let found = grep("cause=error");
+        assert!(found.contains("/sweep/g1/log:") && found.contains("name=sweep\titem=seed=2\tattempt=1"), "{found}");
+        assert_eq!(found.lines().filter(|l| l.contains("/log:")).count(), 1);
+    }
+
+    #[test]
+    fn an_agent_finds_out_why_with_logs_alone() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        b.ask(run("other", &["a"]));
+        b.tick();
+        b.tick_with(NO_MEMORY).unwrap();
+        let unit = b.fake.0.borrow().killed[0].clone();
+        let job = b.running().into_iter().find(|l| l.unit == unit).unwrap();
+        b.end(&job, End::default());
+        b.now += 1000.0;
+        b.tick();
+        b.ask(request("stop", "human").with("name", "x").with("force", 1).with("reason", "wrong data"));
+        let (name, item) = if unit.contains("-r2-") { ("other", "a") } else { ("x", if unit.contains("-i0-") { "a" } else { "b" }) };
+        let m = b.ask(request("logs", "agent:1").with("name", name).with("item", item));
+        let history: Vec<&str> = m.all("history").collect();
+        assert!(history.iter().any(|h| h.contains("end_to_free_memory") && h.contains("memory_available=0")), "{history:?}");
+        assert!(m.get("earlier_attempt").unwrap().ends_with("/a1"));
+        let m = b.verb("logs", "x", "agent:1");
+        let history: Vec<&str> = m.all("history").collect();
+        assert!(!m.encode().contains("force"));
+        assert!(history.last().unwrap().contains("verb=stop by=human reason=wrong data overruled_owner=1 result=ok"), "{history:?}");
+        assert!(history.iter().all(|h| !h.contains("Z start ")) && history.len() <= HISTORY);
+    }
+
+    #[test]
+    fn the_log_tells_why_a_job_had_to_go() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        b.tick();
+        b.tick_with(NO_MEMORY).unwrap();
+        let log = b.log();
+        let line = log.lines().find(|l| l.contains("end_to_free_memory")).unwrap();
+        for part in ["critical", "name=x", "attempt=1", "memory_available=0", "limit=", "used=", "candidates=2", "rule="] {
+            assert!(line.contains(part), "{part} in {line}");
+        }
+        assert!(!log.contains("\tstart\t"), "routine is only in the log of the run");
+        assert!(b.run_log(1).contains(line) && b.run_log(1).contains("info\tstart\trun=1"));
+        b.finish_all();
+        assert!(b.run_log(1).contains("\tend\trun=1") && b.run_log(1).contains("cause=ok\texit=0"));
+    }
+
+    #[test]
+    fn silence_and_deafness_are_told_once() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        b.fake.0.borrow_mut().silent = true;
+        (0..50).for_each(|_| b.tick());
+        assert_eq!(b.log().matches("no answer").count(), 1);
+        assert_eq!(b.running().len(), 1, "it is not taken for ended");
+        b.fake.0.borrow_mut().silent = false;
+        b.fake.0.borrow_mut().deaf = true;
+        b.verb("kill", "x", "agent:1");
+        (0..50).for_each(|_| b.tick());
+        assert_eq!(b.log().matches("cannot_end").count(), 1);
+        b.fake.0.borrow_mut().deaf = false;
+        b.tick();
+        assert_eq!(b.killed(), 1);
+    }
+
+    #[test]
+    fn a_failed_kill_for_memory_is_tried_again() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        b.fake.0.borrow_mut().deaf = true;
+        b.tick_with(NO_MEMORY).unwrap();
+        b.fake.0.borrow_mut().deaf = false;
+        b.tick_with(NO_MEMORY).unwrap();
+        assert_eq!(b.killed(), 1);
+    }
+
+    fn request(verb: &str, by: &str) -> Message {
+        Message::new(verb).with("project", "/p").with("submitter", by).with("directory", "/")
+    }
+    fn run_with(name: &str, by: &str, items: &[&str], limits: Limits) -> Message {
+        let mut m = request("run", by).with("name", name).with("env", "PATH=/usr/bin:/bin");
+        let words = if items.is_empty() { vec!["sh"] } else { vec!["sh", "{}"] };
+        push_template(&mut m, &Template::Arguments(words.into_iter().map(String::from).collect()));
+        push_limits(&mut m, &limits);
+        items.iter().for_each(|i| m.push("item", i));
+        m
+    }
+    fn run(name: &str, items: &[&str]) -> Message {
+        run_with(name, "agent:1", items, Limits { cpus: 1, ..Limits::default() })
+    }
+    fn has(m: &Message, key: &str, value: &str) {
+        assert_eq!(m.get(key), Some(value), "{key} in {m:?}");
+    }
+
+    #[test]
+    fn a_run_from_submission_to_results() {
+        let mut b = Bench::new();
+        let m = b.ask(run("x", &["a", "b", "c"]));
+        assert_eq!(m.verb, "submitted");
+        has(&m, "total", "3");
+        has(&m, "memory_cap", &G.to_string());
+        b.tick();
+        assert_eq!(b.running().len(), 3);
+        for l in b.running() {
+            fs::write(l.folder.join("stderr"), "noise\n@batchli score=2\n").unwrap();
+            fs::write(l.folder.join("output.partial/picture"), "p").unwrap();
+            b.exit(&l, 0);
+        }
+        b.tick();
+        let m = b.verb("results", "x", "agent:1");
+        has(&m, "state", "done");
+        has(&m, "score_mean", "2");
+        assert_eq!(m.fields.last().unwrap().0, "next");
+        assert_eq!(fs::read_to_string(m.get("rows").unwrap()).unwrap().lines().count(), 4);
+        let log = b.ask(request("logs", "agent:1").with("name", "x").with("item", "b"));
+        assert!(Path::new(log.get("output").unwrap()).join("picture").exists());
+        assert!(!log.get("output").unwrap().contains("partial"));
+        assert_eq!(b.fake.0.borrow().forgotten.len(), 3);
+    }
+
+    #[test]
+    fn the_order_for_a_job() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a b"]).with("env", "KEEP=1"));
+        b.tick();
+        let l = b.running().remove(0);
+        let order = Order::decode(&fs::read_to_string(l.folder.join("order")).unwrap()).unwrap();
+        assert_eq!(order.command, ["sh", "a b"]);
+        let get = |k: &str| order.environment.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!((get("KEEP"), get("BATCHLI_JOB"), get("OMP_NUM_THREADS")), ("1".into(), "x/a b".into(), "1".into()));
+        for folder in ["BATCHLI_OUTPUT_DIR", "BATCHLI_STATE", "TMPDIR"] {
+            assert!(Path::new(&get(folder)).is_dir(), "{folder}");
+        }
+        assert!(!get("BATCHLI_SEED").is_empty());
+        assert_eq!(l.cap, G);
+        b.exit(&l, 0);
+        b.tick();
+        assert!(!Path::new(&get("TMPDIR")).exists(), "scratch files are removed");
+        assert!(Path::new(&get("BATCHLI_STATE")).exists());
+    }
+
+    #[test]
+    fn a_failure_keeps_its_output_apart() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        b.exit(&b.running()[0], 1);
+        b.tick();
+        let m = b.verb("results", "x", "agent:1");
+        has(&m, "state", "failed");
+        has(&m, "failed_error", "1");
+        let log = b.ask(request("logs", "agent:1").with("name", "x").with("item", "a"));
+        assert!(log.get("output").unwrap().ends_with("output.partial"));
+        has(&log, "cause", "error");
+        b.verb("retry", "x", "agent:1");
+        b.finish_all();
+        has(&b.verb("results", "x", "agent:1"), "state", "done");
+    }
+
+    #[test]
+    fn a_memory_kill_is_repeated_with_twice_the_cap() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        b.end(&b.running()[0], End { memory_kill: true, ..End::default() });
+        b.tick();
+        assert_eq!(b.running()[0].cap, 2 * G);
+        assert!(b.running()[0].unit.ends_with("-a2.service"));
+    }
+
+    #[test]
+    fn a_single_command_is_not_repeated_after_a_memory_kill() {
+        let mut b = Bench::new();
+        b.ask(run("x", &[]));
+        b.tick();
+        b.end(&b.running()[0], End { memory_kill: true, ..End::default() });
+        b.tick();
+        assert!(b.running().is_empty());
+        let look = b.ask(Message::new("look").with("run", 1));
+        has(&look, "cause", "memory_cap");
+        has(&look, "ended", "1");
+    }
+
+    #[test]
+    fn a_restart_of_the_service_loses_nothing_and_adopts_running_jobs() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        b.tick();
+        let before = b.running();
+        b.restart("boot1");
+        b.tick();
+        assert_eq!(b.fake.0.borrow().started.len(), 2, "nothing started twice");
+        before.iter().for_each(|l| b.exit(l, 0));
+        b.tick();
+        has(&b.verb("results", "x", "agent:1"), "done", "2");
+    }
+
+    #[test]
+    fn a_crash_between_the_journal_and_the_start() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.ask(run("single", &[]));
+        b.tick();
+        // As if the units had never been created.
+        b.fake.0.borrow_mut().started.clear();
+        b.restart("boot1");
+        b.tick();
+        let units: Vec<String> = b.running().iter().map(|l| l.unit.clone()).collect();
+        assert_eq!(units.len(), 1, "the item runs again, the single command does not");
+        assert!(units[0].ends_with("-a2.service"));
+        has(&b.verb("results", "single", "agent:1"), "failed_lost", "1");
+    }
+
+    #[test]
+    fn after_a_reboot_items_are_repeated_once_and_finished_ones_are_kept() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        b.tick();
+        let done = b.running().remove(0);
+        fs::write(done.folder.join("exit"), Record { exit: Some(0), ..Record::default() }.encode()).unwrap();
+        b.restart("boot2");
+        b.tick();
+        let m = b.verb("results", "x", "agent:1");
+        has(&m, "done", "1");
+        has(&m, "running", "1");
+        b.restart("boot3");
+        b.tick();
+        has(&b.verb("results", "x", "agent:1"), "failed_suspect", "1");
+    }
+
+    #[test]
+    fn stopping_and_resuming() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        b.tick();
+        let m = b.ask(request("stop", "agent:1").with("name", "x").with("reason", "worse"));
+        has(&m, "state", "stopping");
+        assert_eq!(b.fake.0.borrow().stopped.len(), 2);
+        has(&b.verb("resume", "x", "agent:1"), "error", "stopping");
+        let running = b.running();
+        b.exit(&running[0], 143);
+        b.exit(&running[1], 0);
+        b.tick();
+        let m = b.verb("results", "x", "agent:1");
+        for (k, v) in [("state", "stopped"), ("done", "1"), ("waiting", "1"), ("failed", "0"), ("reason", "worse")] {
+            has(&m, k, v);
+        }
+        b.verb("resume", "x", "agent:1");
+        b.finish_all();
+        has(&b.verb("results", "x", "agent:1"), "done", "2");
+    }
+
+    #[test]
+    fn a_stop_is_carried_out_after_a_restart() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        b.verb("stop", "x", "agent:1");
+        b.fake.0.borrow_mut().stopped.clear();
+        b.restart("boot1");
+        b.tick();
+        assert_eq!(b.fake.0.borrow().stopped.len(), 1);
+        b.tick();
+        assert_eq!(b.fake.0.borrow().stopped.len(), 1, "told once");
+    }
+
+    #[test]
+    fn a_kill_is_for_good() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        b.verb("kill", "x", "agent:1");
+        assert_eq!(b.fake.0.borrow().killed.len(), 1);
+        b.end(&b.running()[0], End::default());
+        b.tick();
+        has(&b.verb("results", "x", "agent:1"), "state", "killed");
+        has(&b.verb("resume", "x", "agent:1"), "error", "killed");
+        assert!(b.running().is_empty());
+        // Submitting it again starts a new generation.
+        has(&b.ask(run("x", &["a"])), "generation", "2");
+    }
+
+    #[test]
+    fn what_a_human_ended_stays_ended_for_agents() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.verb("kill", "x", "human");
+        for m in [run("x", &["a"]), request("rerun", "agent:1").with("name", "x"), request("resume", "agent:1").with("name", "x").with("force", 1)] {
+            let m = b.ask(m);
+            has(&m, "error", "ended_by_human");
+            assert!(!m.get("hint").unwrap().contains("force"));
+        }
+        has(&b.ask(run_with("x", "human", &["a"], Limits { cpus: 1, ..Limits::default() })), "generation", "2");
+    }
+
+    #[test]
+    fn the_work_of_others_is_protected() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        for verb in ["stop", "kill", "retry", "update", "rerun"] {
+            let m = b.ask(request(verb, "agent:2").with("name", "x").with("program", "sh"));
+            has(&m, "error", "not_yours");
+            assert!(!m.get("hint").unwrap().contains("force"));
+        }
+        has(&b.ask(run_with("x", "agent:2", &["b"], Limits { cpus: 1, ..Limits::default() })), "error", "not_yours");
+        has(&b.verb("results", "x", "agent:2"), "total", "1");
+        has(&b.ask(request("stop", "agent:2").with("name", "x").with("force", 1)), "state", "stopped");
+    }
+
+    #[test]
+    fn repeating_a_command_attaches_to_it() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        let m = b.ask(run("x", &["a", "b"]));
+        has(&m, "attached", "1");
+        has(&m, "run", "1");
+        let m = b.ask(run("x", &["b", "c"]));
+        has(&m, "added_items", "1");
+        has(&m, "total", "3");
+        b.ask(run("single", &[]));
+        has(&b.ask(run("single", &[])), "attached", "1");
+        b.finish_all();
+        assert_eq!(b.fake.0.borrow().started.len(), 4);
+        has(&b.ask(run("x", &["a", "b"])), "generation", "2");
+    }
+
+    #[test]
+    fn versions() {
+        let mut b = Bench::new();
+        let path = b.folder.0.join("g");
+        let program = |text: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&path, format!("\x7fELF{text}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let path = program("one");
+        let submit = || {
+            let mut m = request("run", "agent:1").with("name", "x");
+            push_template(&mut m, &Template::Arguments(vec![path.clone(), "{}".into()]));
+            push_limits(&mut m, &Limits { cpus: 1, jobs: Some(1), ..Limits::default() });
+            m.with("item", "a").with("item", "b")
+        };
+        b.ask(submit());
+        b.tick();
+        let command = |l: &Launch| Order::decode(&fs::read_to_string(l.folder.join("order")).unwrap()).unwrap().command.remove(0);
+        let first = command(&b.running()[0]);
+        assert_eq!(fs::read(&first).unwrap(), b"\x7fELFone");
+        program("two");
+        assert!(b.ask(submit()).get("notice").unwrap().contains("batchli update x"));
+        let m = b.ask(request("update", "agent:1").with("name", "x").with("program", &path));
+        has(&m, "generation", "1");
+        b.exit(&b.running()[0], 0);
+        b.tick();
+        assert_eq!(fs::read(command(&b.running()[0])).unwrap(), b"\x7fELFtwo", "the waiting item uses the new program");
+        b.finish_all();
+        has(&b.verb("results", "x", "agent:1"), "program_versions_mixed", "2");
+        let m = b.ask(request("rerun", "agent:1").with("name", "x").with("program", &path));
+        has(&m, "generation", "2");
+        has(&m, "total", "2");
+        b.finish_all();
+        has(&b.verb("results", "x", "agent:1"), "shared", "2");
+    }
+
+    #[test]
+    fn what_never_fits_is_refused_at_once() {
+        let mut b = Bench::new();
+        let l = Limits { cpus: 1, ..Limits::default() };
+        for limits in [Limits { memory: Some(1 << 50), ..l.clone() }, Limits { cpus: 99, ..l.clone() }, Limits { gpus: 2, ..l }] {
+            has(&b.ask(run_with("x", "agent:1", &["a"], limits)), "error", "too_large");
+        }
+        assert!(b.service.state.runs.is_empty());
+    }
+
+    #[test]
+    fn mistakes_are_refused_with_a_hint() {
+        let mut b = Bench::new();
+        let mut m = request("run", "agent:1").with("name", "x").with("item", "a");
+        push_limits(&mut m, &Limits { cpus: 1, ..Limits::default() });
+        let mut wrong_column = m.clone();
+        push_template(&mut wrong_column, &Template::Arguments(vec!["sh".into(), "{2}".into()]));
+        has(&b.ask(wrong_column), "error", "item");
+        push_template(&mut m, &Template::Arguments(vec!["/no/program".into()]));
+        has(&b.ask(m), "error", "program");
+        has(&b.ask(run("x", &["a"]).with("after", "none")), "error", "no_such_name");
+        has(&b.ask(Message::new("nonsense")), "error", "bad_request");
+        has(&b.verb("results", "none", "agent:1"), "error", "no_such_name");
+        b.ask(run("x", &["a"]));
+        let other = Message::new("results").with("project", "/q").with("submitter", "agent:1").with("name", "x");
+        assert!(b.ask(other).get("hint").unwrap().ends_with("cd /p"));
+        has(&b.verb("logs", "x", "agent:1"), "next", "batchli logs x a");
+        has(&b.ask(request("logs", "agent:1").with("name", "x").with("item", "zz")), "error", "no_such_item");
+        has(&b.ask(request("logs", "agent:1").with("name", "x").with("item", "a")), "error", "not_started");
+    }
+
+    #[test]
+    fn waiting() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b", "c"]));
+        let wait = |b: &mut Bench, count: Option<u32>, timeout: Option<f64>| {
+            let mut m = request("wait", "agent:1").with("name", "x");
+            m.push_some("count", count);
+            m.push_some("timeout", timeout);
+            match b.service.handle(&m, b.now) {
+                Answer::Later(w) => w,
+                Answer::Now(m) => panic!("{m:?}"),
+            }
+        };
+        let (all, one, short) = (wait(&mut b, None, None), wait(&mut b, Some(1), None), wait(&mut b, Some(3), Some(5.0)));
+        b.tick();
+        assert!([&all, &one, &short].iter().all(|w| b.service.waited(w, b.now).is_none()));
+        b.exit(&b.running()[0], 0);
+        b.tick();
+        has(&b.service.waited(&one, b.now).unwrap(), "count_reached", "1");
+        assert!(b.service.waited(&all, b.now).is_none());
+        has(&b.service.waited(&short, b.now + 10.0).unwrap(), "time_limit_reached", "1");
+        b.finish_all();
+        let m = b.service.waited(&all, b.now).unwrap();
+        has(&m, "state", "done");
+        assert_eq!(m.get("time_limit_reached"), None);
+    }
+
+    #[test]
+    fn waiting_ends_when_the_work_can_never_start() {
+        let mut b = Bench::new();
+        b.ask(run("a", &["1"]));
+        b.ask(run("b", &["1"]).with("after", "a"));
+        b.verb("kill", "a", "agent:1");
+        b.tick();
+        let m = b.service.waited(&Waiter { run: 2, count: None, deadline: None }, b.now).unwrap();
+        has(&m, "waiting_for", "a, which was killed");
+    }
+
+    #[test]
+    fn what_cannot_be_started_fails_after_a_few_attempts() {
+        let mut b = Bench::new();
+        b.fake.0.borrow_mut().refuse = true;
+        b.ask(run("x", &["a"]));
+        (0..10).for_each(|_| b.tick());
+        has(&b.verb("results", "x", "agent:1"), "failed_not_started", "1");
+        let log = b.ask(request("logs", "agent:1").with("name", "x").with("item", "a"));
+        let text = fs::read_to_string(Path::new(log.get("folder").unwrap()).join("stderr")).unwrap();
+        assert!(text.contains("no room"));
+    }
+
+    #[test]
+    fn a_shortage_of_memory_ends_one_restartable_job_which_runs_again_later() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        b.tick();
+        let short = Room { memory_available: G, ..ROOM };
+        for _ in 0..3 {
+            b.now += 1.0;
+            b.service.tick(short, b.now).unwrap();
+        }
+        let killed = b.fake.0.borrow().killed.clone();
+        assert_eq!(killed.len(), 1, "one at a time");
+        b.fake.0.borrow_mut().ended.insert(killed[0].clone(), End::default());
+        b.tick();
+        assert_eq!(b.running().len(), 1, "a pause follows");
+        b.now += 100.0;
+        b.tick();
+        assert_eq!(b.running().len(), 2);
+        has(&b.verb("results", "x", "agent:1"), "failed", "0");
+    }
+
+    #[test]
+    fn the_peak_is_measured_and_learned() {
+        let mut b = Bench::new();
+        b.ask(run_with("x", "agent:1", &["a", "b"], Limits { cpus: 1, jobs: Some(1), ..Limits::default() }));
+        b.tick();
+        let l = b.running().remove(0);
+        b.fake.0.borrow_mut().memory.insert(l.unit.clone(), 700 << 20);
+        b.tick();
+        b.fake.0.borrow_mut().memory.insert(l.unit.clone(), 10 << 20);
+        b.tick();
+        b.exit(&l, 0);
+        b.tick();
+        assert_eq!(b.running()[0].cap, (700 << 20) * 3 / 2);
+    }
+
+    #[test]
+    fn a_full_disk_starts_nothing_and_loses_nothing() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.service.tick(Room { disk_free: 0, ..ROOM }, b.now).unwrap();
+        assert!(b.running().is_empty());
+        has(&b.verb("results", "x", "agent:1"), "waiting_for", "disk space");
+        assert!(b.ask(Message::new("status")).get("run").unwrap().contains("waiting_for=disk_space"));
+        b.finish_all();
+        has(&b.verb("results", "x", "agent:1"), "state", "done");
+    }
+
+    #[test]
+    fn a_program_that_removes_its_output_directory_has_failed() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.tick();
+        let l = b.running().remove(0);
+        fs::remove_dir_all(l.folder.join("output.partial")).unwrap();
+        b.exit(&l, 0);
+        b.tick();
+        has(&b.verb("results", "x", "agent:1"), "failed_error", "1");
+    }
+
+    /// The service is restarted after random steps, and every item must be counted exactly once.
+    #[test]
+    fn random_restarts_lose_and_repeat_nothing() {
+        use batchli_core::random::Random;
+        for seed in 0..10 {
+            let (mut b, mut random) = (Bench::new(), Random::new(seed));
+            let items: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+            b.ask(run("x", &items.iter().map(String::as_str).collect::<Vec<_>>()));
+            let mut finished = 0;
+            for _ in 0..2000 {
+                b.tick();
+                let running = b.running();
+                if running.is_empty() {
+                    break;
+                }
+                let l = &running[random.below(running.len() as u64) as usize];
+                match random.below(4) {
+                    0 => b.end(l, End::default()),
+                    1 => b.end(l, End { memory_kill: true, ..End::default() }),
+                    _ => {
+                        b.exit(l, 0);
+                        finished += 1;
+                    }
+                }
+                if random.below(3) == 0 {
+                    b.restart("boot1");
+                }
+            }
+            let run = &b.service.state.runs[&1];
+            // Memory kills may push an item to the largest cap, where it fails for good.
+            assert_eq!(run.done, finished, "seed {seed}");
+            assert_eq!(run.done + run.failed, 30, "seed {seed}");
+            assert_eq!(b.fake.0.borrow().forgotten.len(), b.fake.0.borrow().started.len());
+        }
+    }
+}

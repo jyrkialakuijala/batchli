@@ -3,17 +3,18 @@
 Batchli will run the computations of people and AI agents on one Linux workstation and a few helper computers, without
 letting them take the workstation down.
 
-> **Status: design only.** The program does not exist yet, and the commands below show how it is meant to work. What
-> can be used today is [baseline/](baseline/README.md): protection with stock systemd settings and two small scripts.
+> **Status: early code, not ready for use.** The first version of the service and its commands passes its unit tests, but
+> has not yet run real jobs. Helpers and the timeline do not exist yet. What can be used today is
+> [baseline/](baseline/README.md): protection with stock systemd settings and two small scripts.
 
-The name follows Brotli, Zopfli, Guetzli, Butteraugli and Jpegli: the Swiss German ending makes it "a little batch".
+The name means a small batch processing system: *-li* is a Swiss German diminutive.
 
 ## The idea
 
 An experiment is an ordinary program that handles one item and exits:
 
 ```
-batchli map --items items.txt -- ./generate --seed {}
+batchli run --name generate ./generate --seed {} :::: items.txt
 ```
 
 Batchli runs as many items at once as the computers can carry, and collects the results in one table. The program needs
@@ -29,18 +30,19 @@ no library, and still runs by hand.
 ## A typical session, as planned
 
 ```
-batchli map --items items.txt -- ./generate --seed {}   # start an experiment
-batchli wait generate --done 50                         # return when 50 items are finished
-batchli peek generate                                   # look at the results so far
-batchli update --rerun generate target/release/generate # compare a new version on the same items
-batchli stop generate --reason "no longer relevant"     # stop, and keep the results
-batchli resume generate                                 # continue after all
+batchli run --name generate ./generate --seed {} :::: items.txt   # start an experiment
+batchli wait generate --count 50                                  # return when 50 items are finished
+batchli results generate                                          # look at the results so far
+batchli rerun generate --program target/release/generate          # compare a new version on the same items
+batchli stop generate --reason "no longer relevant"               # stop, and keep the results
+batchli resume generate                                           # continue after all
 ```
 
 ## Documents
 
 | Document | Read it for |
 |---|---|
+| [CLIENT.md](CLIENT.md) | The commands, on one page, for agents and people |
 | [INTRODUCTION.md](INTRODUCTION.md) | Why this exists, what it is not, and what makes it hard |
 | [DESIGN.md](DESIGN.md) | How it will work, what exists already, the order of building it, and the open questions |
 | [LATER.md](LATER.md) | Macs, and borrowing a computer from a local AI model |

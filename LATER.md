@@ -47,7 +47,7 @@ between_loans_min = 14400 # seconds
 
 - **One idle moment is not enough.** An agent pauses between requests while it runs tools, so the model must stay idle
   for a while. The idle check runs about once per second, and any request starts the wait again.
-- **A busy model wins.** The big job stays in the queue, and `list` and `wait` say that it is waiting for the model to
+- **A busy model wins.** The big job stays in the queue, and `status` and `wait` say that it is waiting for the model to
   become idle. Only a human can force the loan.
 - **A small gap remains.** A request that arrives just as the model stops will fail, so clients must be able to retry.
 - **Batchli does not manage the model.** It only runs these commands, so it remains a manager of work that ends.
@@ -56,7 +56,7 @@ between_loans_min = 14400 # seconds
 - **A lost connection does not end a loan.** The helper keeps the end time and enforces it on its own clock. The job
   continues until then, even beyond its lease, and the main computer does not requeue it before the loan has ended.
 - **If the model does not come back**, the helper tries `start` three times, then marks itself as needing a human, shows
-  this in `list` and on the timeline, and sends one notification. It takes no jobs in that state.
+  this in `status` and on the timeline, and sends one notification. It takes no jobs in that state.
 - **A loan has a limit**, which covers all jobs in it together. A job starts only if a cautious prediction of its time
   fits in what is left of the loan, or if a human consents. Otherwise the model returns, and the job waits. At the
   limit, a job that can save a checkpoint does so and continues in a later loan; any other is stopped.

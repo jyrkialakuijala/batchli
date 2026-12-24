@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Runs the real batchlid with the user's real systemd, but with its own socket, storage, slice and a small pool.
+
+    cargo build && tests/live
+
+Nothing is installed, and everything that was started is removed at the end. Independent parts run at the same time."""
+import concurrent.futures as cf
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOLS = os.environ.get("BATCHLI_TOOLS", os.path.join(HERE, "target", "debug"))
+ROOT = tempfile.mkdtemp(prefix="batchli-live-")
+SLICE = "batchlilive%d.slice" % os.getpid()
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("BATCHLI", "CLAUDE"))}
+ENV.update(BATCHLI_ROOT=ROOT + "/state", BATCHLI_SOCKET=ROOT + "/socket", BATCHLI_CONFIG=ROOT + "/config",
+           BATCHLI_SLICE=SLICE, BATCHLI_SUBMITTER="agent:test")
+HOG = "x = bytearray(300 << 20); print('fits')"
+
+
+def batchli(*words, code=0, env=None, timeout=60, cwd=None):
+    done = subprocess.run([TOOLS + "/batchli", *words], env=dict(ENV, **(env or {})), cwd=cwd or ROOT, timeout=timeout,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if code is not None and done.returncode != code:
+        raise AssertionError("%s gave %d, not %d:\n%s%s" % (words, done.returncode, code, done.stdout, done.stderr))
+    done.fields = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+    return done
+
+
+def service():
+    process = subprocess.Popen([TOOLS + "/batchlid"], env=ENV)
+    for _ in range(100):
+        if os.path.exists(ROOT + "/socket") and batchli("status", code=None).returncode == 0:
+            return process
+        time.sleep(0.05)
+    raise AssertionError("the service does not answer")
+
+
+def items_and_results():
+    batchli("run", "--name", "items", "batchli report score={} && echo hi {} && echo x > \"$BATCHLI_OUTPUT_DIR/f\"",
+            ":::", "1", "2", "3")
+    got = batchli("wait", "items", "--timeout", "30").fields
+    assert (got["done"], got["score_mean"]) == ("3", "2"), got
+    logs = batchli("logs", "items", "2")
+    assert "hi 2" in logs.stdout and os.listdir(logs.fields["output"]) == ["f"], logs.stdout
+    assert len(open(got["rows"]).readlines()) == 4
+
+
+def single_command():
+    done = batchli("run", "--name", "single", "echo out; echo err >&2; exit 7", code=7)
+    assert done.stdout == "out\n" and "err\n" in done.stderr, done
+
+
+def memory_cap():
+    done = batchli("run", "--name", "hog", "--mem", "100M", "python3", "-c", HOG, code=1)
+    assert "memory cap" in done.stderr, done.stderr
+    batchli("run", "--name", "hogs", "--mem", "100M", "python3 -c \"%s\" # {}" % HOG, ":::", "a")
+    got = batchli("wait", "hogs", "--timeout", "50").fields
+    assert (got["state"], got["retried_with_more_memory"]) == ("done", "1"), got
+
+
+def time_limit():
+    batchli("run", "--name", "slow", "--timeout", "1", "sleep {}", ":::", "0", "50")
+    got = batchli("wait", "slow", "--timeout", "50", code=1).fields
+    assert (got["done"], got["failed_timeout"]) == ("1", "1"), got
+
+
+def children_end_with_their_job():
+    mark = "61%d" % os.getpid()
+    batchli("run", "--name", "children", "sleep %s & echo started" % mark)
+    time.sleep(1)
+    assert subprocess.run(["pgrep", "-f", "sleep " + mark], capture_output=True).returncode == 1
+
+
+def stop_and_kill():
+    for verb, state in (("stop", "stopped"), ("kill", "killed")):
+        batchli("run", "--name", verb + "me", "--detach", "sleep", "100")
+        batchli("wait", verb + "me", "--timeout", "1", code=124)
+        batchli(verb, verb + "me")
+        assert batchli("wait", verb + "me", "--timeout", "20", code=1).fields["state"] == state
+
+
+def environment():
+    done = batchli("run", "--name", "env", "--env", "MINE", "echo \"$MINE $SECRET\"; batchli run true || echo refused",
+                   env={"MINE": "a b", "SECRET": "s"})
+    assert done.stdout == "a b \nrefused\n", done.stdout
+    # The service looks a few times a second.
+    time.sleep(2)
+    assert not os.path.exists(ROOT + "/state/secrets/%s" % run_number("env"))
+
+
+def run_number(name):
+    """The run's number, from the log of the service."""
+    lines = [line.split("\t") for line in open(ROOT + "/state/log")]
+    return next(w[4:] for line in lines if "name=" + name in line for w in line if w.startswith("run="))
+
+
+def long_log():
+    batchli("run", "--name", "chatty", "yes {}", ":::", "a")
+    got = batchli("wait", "chatty", "--timeout", "50", code=1).fields
+    assert got["failed_log_limit"] == "1", got
+    log = open(ROOT + "/state/log").read()
+    assert "critical\tend_for_log_size" in log, log
+
+
+def quiet_system_journal():
+    batchli("run", "--name", "quiet", "true {}", ":::", *map(str, range(5)))
+    batchli("wait", "quiet", "--timeout", "40")
+    unit = "batchli-*-r%s-i*" % run_number("quiet")
+    lines = subprocess.run(["journalctl", "--user", "-q", "--no-pager", "-o", "cat", "--since", "-2min", "-u", unit],
+                           capture_output=True, text=True).stdout
+    assert lines == "", lines
+
+
+def main():
+    open(ROOT + "/config", "w").write("pool_memory=1500M\npool_cpus=8\nfirst_memory=100M\nreserve_disk=1G\nlog_limit=20M\n")
+    failed, process = 0, service()
+    try:
+        parts = [items_and_results, single_command, memory_cap, time_limit, children_end_with_their_job, stop_and_kill, environment,
+                 long_log, quiet_system_journal]
+        with cf.ThreadPoolExecutor(len(parts)) as pool:
+            jobs = {pool.submit(part): part.__name__ for part in parts}
+            for job in cf.as_completed(jobs):
+                problem = job.exception()
+                failed += problem is not None
+                print("ok     " if problem is None else "FAILED ", jobs[job], problem or "", flush=True)
+        # The service is killed while jobs run: they go on, and nothing is counted twice or lost.
+        batchli("run", "--name", "survive", "sleep 2; echo {}", ":::", *map(str, range(6)))
+        time.sleep(0.7)
+        process.kill()
+        process.wait()
+        time.sleep(0.5)
+        process = service()
+        got = batchli("wait", "survive", "--timeout", "40").fields
+        rows = [line.split("\t") for line in open(got["rows"])][1:]
+        good = got["done"] == "6" and all(row[3] == "1" for row in rows)
+        failed += not good
+        print("ok     " if good else "FAILED ", "the_service_is_killed", "" if good else (got, rows))
+    finally:
+        process.kill()
+        process.wait()
+        subprocess.run(["systemctl", "--user", "stop", SLICE])
+        shutil.rmtree(ROOT)
+    sys.exit(failed > 0)
+
+
+main()
