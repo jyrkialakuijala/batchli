@@ -15,7 +15,7 @@ batchli results NAME                                    # results so far, compar
 |---|---|
 | Combine or split items | `::: a b ::: 1 2` or `--colsep '\t'`, then `{1} {2}` |
 | Look | `status`, `run --dry-run ...` |
-| Find out why | `logs NAME ITEM`: the end of its output, and what Batchli did to it and why. `logs NAME`: the same for the whole run |
+| Find out why | `logs NAME ITEM`: the end of its output, and what Batchli did to it and why. `logs NAME`: all failures, grouped by their last line |
 | End | `stop NAME` (then `resume NAME` continues), `kill NAME` (for good) |
 | Repeat failed items | `retry NAME --failed` |
 | Fix a bug, keep finished items | `update NAME --program ./prog`, then `retry NAME --failed` if some failed |

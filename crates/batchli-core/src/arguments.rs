@@ -228,10 +228,11 @@ pub fn parse(words: &[String]) -> Result<Command, Refusal> {
         }
         "results" => Ok(Command::Results { name: one_name("results", rest, &[], |_, _| Ok(()))? }),
         "status" => {
+            // Many agents expect `status NAME`. The state of one run is a part of its results.
             if rest.is_empty() {
                 Ok(Command::Status)
             } else {
-                refuse("batchli status shows everything and takes nothing", "For one run, use: batchli results NAME")
+                Ok(Command::Results { name: one_name("status", rest, &[], |_, _| Ok(()))? })
             }
         }
         "logs" => {
@@ -727,7 +728,8 @@ mod tests {
         }
         assert_eq!(ok(&["--version"]), Command::Version);
         assert_eq!(ok(&["status"]), Command::Status);
-        hint(&["status", "s7"]);
+        assert_eq!(ok(&["status", "s7"]), Command::Results { name: "s7".into() });
+        hint(&["status", "s7", "x"]);
         assert_eq!(run(&["run", "./g", "--help"]).template.words(), ["./g", "--help"]);
     }
 }

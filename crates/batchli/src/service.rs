@@ -80,6 +80,8 @@ pub struct Service<L: Launcher> {
 
 /// Lines about one run or item in the answer to `logs`. Agents pay for every word they read.
 const HISTORY: usize = 10;
+/// Failed items whose output is read to group them.
+const FAILURES: usize = 500;
 /// Seconds between looks for the largest writer: it reads whole folders.
 const DISK_PAUSE: f64 = 5.0;
 /// Rounds after which a job that cannot be ended is reported.
@@ -100,6 +102,12 @@ fn disk_size(folder: &Path) -> u64 {
             Err(_) => 0,
         })
         .sum()
+}
+
+/// The last line that a program wrote, which mostly names its error. Reports do not count.
+fn last_line(text: &str) -> String {
+    let lines = text.lines().map(|l| l.trim_end().rsplit('\r').next().unwrap_or("").trim());
+    short(lines.rev().find(|l| !l.is_empty() && !l.starts_with("@batchli")).unwrap_or(""))
 }
 
 fn short(text: &str) -> String {
@@ -625,7 +633,7 @@ impl<L: Launcher> Service<L> {
                 let timeout: Option<f64> = m.parse("timeout").map_err(bad)?;
                 Ok(Answer::Later(Waiter { run, count, deadline: timeout.map(|t| now + t) }))
             }
-            "logs" => self.logs(run, m.get("item")).map(Answer::Now),
+            "logs" => self.logs(run, m.get("item"), now).map(Answer::Now),
             "stop" | "kill" => {
                 self.may_change(run, &by, m)?;
                 let kill = m.verb == "kill";
@@ -909,6 +917,11 @@ impl<L: Launcher> Service<L> {
     fn results(&self, id: u64, now: f64) -> Message {
         let run = &self.state.runs[&id];
         let mut m = digest::results(&self.state, run, self.waiting.get(&id).copied(), now);
+        if let Some(b) = self.state.blocker(run).filter(|b| !run.ended() && b.ended() && b.hold.is_some()) {
+            // To wait for it would be in vain.
+            m.fields.retain(|(k, _)| k != "next");
+            m.push("next", format!("It cannot start, because {} was {}. See: batchli logs {}", b.name, b.state_name(), b.name));
+        }
         if run.has_items {
             let folder = run_folder(&self.root, run);
             let path = folder.join("results.tsv");
@@ -924,7 +937,7 @@ impl<L: Launcher> Service<L> {
         m
     }
 
-    fn logs(&self, id: u64, item: Option<&str>) -> Result<Message, Message> {
+    fn logs(&self, id: u64, item: Option<&str>, now: f64) -> Result<Message, Message> {
         let run = &self.state.runs[&id];
         let index = match item {
             Some(text) => run.find_item(text).ok_or_else(|| {
@@ -934,6 +947,7 @@ impl<L: Launcher> Service<L> {
             None if !run.has_items => 0,
             None => {
                 let mut m = Message::new("logs");
+                self.push_failures(&mut m, run);
                 self.push_history(&mut m, id, None);
                 // The most useful item to look at next is one that failed.
                 let failed = run.entries.iter().find(|e| matches!(e.status, batchli_core::state::Status::Failed(_)));
@@ -944,7 +958,12 @@ impl<L: Launcher> Service<L> {
         };
         let entry = &run.entries[index as usize];
         if entry.attempts == 0 {
-            return Err(error("not_started", "this item has not started yet", format!("batchli wait {} --timeout 9m", run.name)));
+            let mut m = self.results(id, now);
+            let next = m.fields.iter().position(|(k, _)| k == "next").map(|i| m.fields.remove(i));
+            m.fields.insert(0, ("not_started".into(), "1".into()));
+            self.push_history(&mut m, id, Some(&short(&entry.item.text())));
+            m.fields.extend(next);
+            return Ok(m);
         }
         let folder = attempt_folder(&self.root, run, index, entry.attempts);
         let output = folder.join(if folder.join("output").exists() { "output" } else { "output.partial" });
@@ -962,6 +981,37 @@ impl<L: Launcher> Service<L> {
         }
         self.push_history(&mut m, id, Some(&short(&entry.item.text())));
         Ok(m)
+    }
+
+    /// The failed items, grouped by cause and by the last line that they wrote to stderr.
+    fn push_failures(&self, m: &mut Message, run: &Run) {
+        let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
+        let failed = run.entries.iter().enumerate().filter(|(_, e)| matches!(e.status, batchli_core::state::Status::Failed(_)));
+        for (i, entry) in failed.take(FAILURES) {
+            let folder = attempt_folder(&self.root, run, i as u32, entry.attempts);
+            let line = tail(&folder.join("stderr"), 4096).map(|(text, _)| last_line(&text)).unwrap_or_default();
+            let exit = entry.last.as_ref().and_then(|l| l.code).map_or(String::new(), |c| format!(" exit={c}"));
+            let batchli_core::state::Status::Failed(cause) = entry.status else { continue };
+            let what = format!("cause={cause}{exit} last_line={line}");
+            // Messages that differ only in numbers are of one kind.
+            let kind: String = what.chars().filter(|c| !c.is_ascii_digit()).collect();
+            let item = batchli_core::items::quote(&short(&entry.item.text()));
+            match groups.iter_mut().find(|g| g.0 == kind) {
+                Some(group) => group.2.push(item),
+                None => groups.push((kind, what, vec![item])),
+            }
+        }
+        groups.sort_by_key(|g| std::cmp::Reverse(g.2.len()));
+        for (_, what, items) in groups.iter().take(HISTORY) {
+            let more = if items.len() > 5 { " ..." } else { "" };
+            m.push("failure", format!("items={} {what} [{}{more}]", items.len(), items[..items.len().min(5)].join(" ")));
+        }
+        if groups.len() > HISTORY {
+            m.push("more_kinds_of_failure", groups.len() - HISTORY);
+        }
+        if run.failed as usize > FAILURES {
+            m.push("failures_not_examined", run.failed as usize - FAILURES);
+        }
     }
 
     fn push_history(&self, m: &mut Message, run: u64, item: Option<&str>) {
@@ -1360,6 +1410,45 @@ mod tests {
         assert!(!log.contains("agent:3"), "reading changes nothing");
         assert!(!log.contains("force") && !b.run_log(1).contains("force"));
         assert!(b.journal().contains("extended\trun=1\tby=agent:1"));
+    }
+
+    #[test]
+    fn failures_are_grouped_by_their_last_line() {
+        let mut b = Bench::new();
+        let items: Vec<String> = (0..8).map(|i| format!("i{i}")).collect();
+        b.ask(run("x", &items.iter().map(String::as_str).collect::<Vec<_>>()));
+        b.tick();
+        for l in b.running() {
+            let n: u32 = l.folder.parent().unwrap().file_name().unwrap().to_str().unwrap()[1..].parse().unwrap();
+            let last = if n < 6 { format!("speed {n}00 is not physical") } else { "KeyError: 'a'\n@batchli score=1".into() };
+            fs::write(l.folder.join("stderr"), format!("ERROR: harmless\n{last}\n\n")).unwrap();
+            b.exit(&l, 1);
+        }
+        b.tick();
+        let m = b.verb("logs", "x", "agent:1");
+        let got: Vec<&str> = m.all("failure").collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].starts_with("items=6 cause=error exit=1 last_line=speed ") && got[0].ends_with(" ...]"), "{got:?}");
+        assert_eq!(got[1], "items=2 cause=error exit=1 last_line=KeyError: 'a' [i6 i7]");
+        assert_eq!(last_line("a\n1%\r2%\n\n"), "2%");
+        assert_eq!(last_line(""), "");
+    }
+
+    #[test]
+    fn what_waits_in_vain_says_so() {
+        let mut b = Bench::new();
+        b.ask(run("first", &["a"]));
+        b.ask(run("second", &[]).with("after", "first"));
+        b.tick();
+        assert!(b.verb("logs", "second", "agent:1").get("next").unwrap().contains("wait"));
+        b.verb("kill", "first", "agent:1");
+        b.running().iter().for_each(|l| b.end(l, End::default()));
+        b.tick();
+        for verb in ["results", "logs"] {
+            let m = b.verb(verb, "second", "agent:1");
+            assert!(m.get("next").unwrap().ends_with("first was killed. See: batchli logs first"), "{m:?}");
+        }
+        assert!(b.verb("logs", "second", "agent:1").all("history").any(|h| h.contains("verb=run")));
     }
 
     #[test]
@@ -1775,7 +1864,7 @@ mod tests {
         assert!(b.ask(other).get("hint").unwrap().ends_with("cd /p"));
         has(&b.verb("logs", "x", "agent:1"), "next", "batchli logs x a");
         has(&b.ask(request("logs", "agent:1").with("name", "x").with("item", "zz")), "error", "no_such_item");
-        has(&b.ask(request("logs", "agent:1").with("name", "x").with("item", "a")), "error", "not_started");
+        has(&b.ask(request("logs", "agent:1").with("name", "x").with("item", "a")), "not_started", "1");
     }
 
     #[test]
