@@ -19,6 +19,7 @@ const HELP: &str = "batchli-chaos: simulate agents that overload one computer, w
   --memory GIB         memory of the simulated computer (128)
   --session-crash P    how likely full memory takes the whole session down; otherwise only the largest process and its
                        agent are lost (0.1)
+  --each               also print every seed, to compare two versions of Batchli
   --night-watch        somebody can restart the computer at night too
   --patience S         how long a large job waits until smaller ones may no longer pass it, in Batchli (its default)";
 
@@ -34,16 +35,21 @@ struct Options {
     settings: Settings,
     seeds: u64,
     threads: usize,
+    each: bool,
 }
 
 fn options() -> Result<Options, String> {
     let computer = Computer { memory: 128.0 * GIB, swap: 8.0 * GIB, threads: 32 };
     let settings = Settings { computer, days: 14.0, load: 1.0, agents: None, session_crash: 0.1, night_watch: false, patience: None };
-    let mut o = Options { settings, seeds: 20, threads: 2 };
+    let mut o = Options { settings, seeds: 20, threads: 2, each: false };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
         if word == "--night-watch" {
             o.settings.night_watch = true;
+            continue;
+        }
+        if word == "--each" {
+            o.each = true;
             continue;
         }
         if word == "--help" {
@@ -181,9 +187,27 @@ fn report(o: &Options, results: &[Vec<Outcome>]) {
     }
 }
 
+/// One line for each scenario, seed and measure.
+fn report_each(o: &Options, results: &[Vec<Outcome>]) {
+    for (i, outcomes) in results.iter().enumerate() {
+        for (seed, outcome) in outcomes.iter().enumerate() {
+            for (name, _, measure) in MEASURES {
+                let letter = (b'A' + i as u8) as char;
+                println!("each\t{letter}\t{}\t{name}\t{}", seed + 1, measure(outcome, o.settings.days));
+            }
+        }
+    }
+}
+
 fn main() {
     match options() {
-        Ok(o) => report(&o, &simulate(&o)),
+        Ok(o) => {
+            let results = simulate(&o);
+            report(&o, &results);
+            if o.each {
+                report_each(&o, &results);
+            }
+        }
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(2);

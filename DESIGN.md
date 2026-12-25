@@ -477,8 +477,8 @@ partial results unrepresentative.
 **Large jobs do not starve.** A job that does not fit gets a reservation: a computer and a predicted start time.
 
 - Reservations hold across all projects, and newer generations do not cancel them. Each project has at most one.
-- A job may start in the gap only if a cautious prediction (the 90 % quantile) says it ends in time. Jobs without a
-  prediction may not.
+- A job may start in the gap only if a cautious prediction (the 90 % quantile) says it ends in time, or if it fits beside
+  the large job. A job without a prediction may start only if it fits beside it.
 - **A job is never stopped because our prediction was wrong.** The reservation moves instead, and no more jobs are
   let into the gap until the large job has started. Its wait is thus bounded by the jobs already running.
 

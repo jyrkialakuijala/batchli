@@ -1,11 +1,14 @@
 //! Which item starts next, with which cap, and which job ends first when the computer is short of memory.
 
+use crate::arguments::Limits;
 use crate::state::{Run, State};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 /// Time constant of the leaky average of each project's usage.
 const USAGE_TIME: f64 = 3600.0;
+/// Seconds that a running job without a prediction is expected to go on, at least.
+const UNKNOWN: f64 = 60.0;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -143,6 +146,9 @@ pub struct Scheduler {
     usage: HashMap<Option<String>, f64>,
     updated: Option<f64>,
     blocked_since: HashMap<u64, f64>,
+    /// When a run that waited too long should start, as predicted when its turn came. It never moves, so that small jobs
+    /// cannot put it off again and again.
+    promised: HashMap<u64, f64>,
     pause_until: f64,
 }
 
@@ -153,6 +159,39 @@ struct Free {
     cpus: i64,
     gpus: i64,
     jobs: usize,
+}
+
+/// Room kept for one large job. Others may start only if they do not delay it.
+struct Reservation {
+    start: f64,
+    /// What is left beside the large job at that time.
+    memory: i128,
+    cpus: i64,
+    gpus: i64,
+}
+
+impl Reservation {
+    /// Whether a job of this run can start now. A job without a prediction may only use what the large job leaves.
+    fn admits(&mut self, state: &State, run: &Run, cap: u64, now: f64) -> bool {
+        if longest(state, run).is_some_and(|d| now + d <= self.start) {
+            return true;
+        }
+        let left = (self.memory - i128::from(cap), self.cpus - i64::from(run.limits.cpus), self.gpus - i64::from(run.limits.gpus));
+        if left.0 < 0 || left.1 < 0 || left.2 < 0 {
+            return false;
+        }
+        (self.memory, self.cpus, self.gpus) = left;
+        true
+    }
+}
+
+/// A cautious prediction (the 90 % quantile) of how long a job of this run takes.
+fn longest(state: &State, run: &Run) -> Option<f64> {
+    let learned = state.estimate(run).and_then(|e| e.duration()).map(|(_, high)| high);
+    match (learned, run.limits.timeout) {
+        (Some(d), Some(t)) => Some(d.min(t)),
+        (d, t) => d.or(t),
+    }
 }
 
 /// The cap of the next attempt of an item.
@@ -223,6 +262,8 @@ impl Scheduler {
             }
         }
         self.blocked_since.retain(|id, _| candidates.iter().any(|r| r.id == *id));
+        let waits = &self.blocked_since;
+        self.promised.retain(|id, _| waits.contains_key(id));
         let everything = if measured.disk_free < config.reserve_disk {
             Some(Reason::Disk)
         } else if now < self.pause_until {
@@ -248,8 +289,9 @@ impl Scheduler {
             queues.insert(run.id, queue);
         }
 
+        let mut reservation: Option<Reservation> = None;
         while !candidates.is_empty() {
-            // A run that has waited too long goes first, and nothing passes it.
+            // A run that has waited too long goes first, and what passes it may not delay it.
             let patient = |r: &&Run| self.blocked_since.get(&r.id).is_some_and(|&t| now - t >= config.patience);
             let overdue = candidates
                 .iter()
@@ -269,9 +311,12 @@ impl Scheduler {
             } else {
                 Self::obstacle(&free, run, cap)
             };
+            let refused = |r: &mut Reservation| !r.admits(state, run, cap, now);
+            let reason = reason.or_else(|| reservation.as_mut().is_some_and(refused).then_some(Reason::LargeJob));
             let Some(reason) = reason else {
                 decision.start.push(Start { run: run.id, item, cap });
                 self.blocked_since.remove(&run.id);
+                self.promised.remove(&run.id);
                 *started.entry(run.id).or_insert(0) += 1;
                 *occupied.entry(run.id).or_insert(0.0) += Self::size(config, cap, run.limits.cpus);
                 free.memory -= cap;
@@ -298,10 +343,13 @@ impl Scheduler {
             let ours = !matches!(reason, Reason::Jobs | Reason::MemoryOutside) && free.jobs > 0 && running == 0;
             if !ours {
                 self.blocked_since.remove(&run.id);
-            } else {
+                self.promised.remove(&run.id);
+            } else if reservation.is_none() || reason == Reason::Exclusive {
                 self.blocked_since.entry(run.id).or_insert(now);
-                // An exclusive run needs an empty computer, so it cannot wait for a gap.
-                if overdue.is_some() || reason == Reason::Exclusive {
+                if overdue.is_some() && reason != Reason::Exclusive {
+                    reservation = Some(self.reserve(state, &free, run, cap, now));
+                } else if reason == Reason::Exclusive {
+                    // An exclusive run needs an empty computer, so it cannot wait for a gap.
                     for other in &candidates {
                         decision.waiting.insert(other.id, Reason::LargeJob);
                     }
@@ -310,6 +358,40 @@ impl Scheduler {
             }
         }
         decision
+    }
+
+    /// Keep room for a large job, at the time when enough of the running jobs should have ended.
+    fn reserve(&mut self, state: &State, free: &Free, run: &Run, cap: u64, now: f64) -> Reservation {
+        let mut ends: Vec<(f64, u64, &Limits)> = Vec::new();
+        for r in state.active() {
+            let predicted = longest(state, r);
+            for a in r.running().filter_map(|i| r.attempt(i)) {
+                let elapsed = (now - a.started).max(0.0);
+                // Without a prediction, or after it has passed: run times are heavy-tailed, so expect as long again.
+                let left = predicted.map(|d| d - elapsed).filter(|l| *l > 0.0).unwrap_or(elapsed.max(UNKNOWN));
+                ends.push((now + left, a.cap, &r.limits));
+            }
+        }
+        ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut left = Reservation {
+            start: now,
+            memory: i128::from(free.memory) - i128::from(cap),
+            cpus: free.cpus - i64::from(run.limits.cpus),
+            gpus: free.gpus - i64::from(run.limits.gpus),
+        };
+        let promised = self.promised.get(&run.id).copied();
+        for (end, cap, limits) in ends {
+            let fits = left.memory >= 0 && left.cpus >= 0 && left.gpus >= 0;
+            if promised.map_or(fits && end > left.start, |p| end > p) {
+                break;
+            }
+            left.start = end;
+            left.memory += i128::from(cap);
+            left.cpus += i64::from(limits.cpus);
+            left.gpus += i64::from(limits.gpus);
+        }
+        left.start = *self.promised.entry(run.id).or_insert(left.start);
+        left
     }
 
     fn obstacle(free: &Free, run: &Run, cap: u64) -> Option<Reason> {
@@ -415,7 +497,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Event, Submission};
+    use crate::event::{Ended, Event, Submission};
     use crate::outcome::Cause;
     use crate::random::Random;
     use crate::state::testing::*;
@@ -637,21 +719,120 @@ mod tests {
         let d = scheduler.decide(&s, &config(), &plenty(), 0.0);
         assert_eq!(count(&d, small), 7, "70 of the pool's GiB");
         carry_out(&mut s, &d);
-        let big = add_with(&mut s, "/precious", "big", 1, |x| x.limits.memory = Some(60 * G));
+        let big = add_with(&mut s, "/precious", "big", 1, |x| x.limits.memory = Some(65 * G));
         // One small job ends: at first another small one takes its place.
         end(&mut s, small, d.start[0].item, Cause::Ok);
         let d2 = scheduler.decide(&s, &config(), &plenty(), 10.0);
         assert_eq!((count(&d2, small), d2.waiting[&big]), (1, Reason::Memory));
         carry_out(&mut s, &d2);
-        // After the patience, the computer empties for the large job.
+        // After the patience, the computer empties for the large job: the small ones would take too long.
         end(&mut s, small, d.start[1].item, Cause::Ok);
-        let d3 = scheduler.decide(&s, &config(), &plenty(), 700.0);
+        for _ in 0..40 {
+            learn(&mut s, "/precious", "small", 5000.0);
+        }
+        let d3 = scheduler.decide(&s, &config(), &plenty(), 2900.0);
         assert!(d3.start.is_empty());
         assert_eq!(d3.waiting[&small], Reason::LargeJob);
         for item in s.runs[&small].running().collect::<Vec<_>>() {
             end(&mut s, small, item, Cause::Ok);
         }
-        assert_eq!(count(&scheduler.decide(&s, &config(), &plenty(), 800.0), big), 1);
+        assert_eq!(count(&scheduler.decide(&s, &config(), &plenty(), 3000.0), big), 1);
+    }
+
+    /// One more finished job of a program, which teaches how long it takes.
+    fn learn(s: &mut State, project: &str, name: &str, seconds: f64) {
+        let id = add(s, project, name, 1);
+        start(s, id, 0, G);
+        let e = Ended { elapsed: seconds, ..ended(s, id, 0, Cause::Ok) };
+        s.apply(&Event::Ended(Box::new(e))).unwrap();
+    }
+
+    /// Six jobs of 10 GiB and about 1000 s run since time 2000, and a job of 60 GiB has waited too long at 2100.
+    fn a_large_job_waits() -> (State, Scheduler, u64, u64) {
+        let mut s = State::default();
+        for (name, seconds) in [("long", 1000.0), ("short", 10.0)] {
+            // Each program has its own arguments, and so its own history.
+            (0..40).for_each(|_| learn(&mut s, &format!("/precious/{name}"), name, seconds));
+        }
+        let long = add_with(&mut s, "/precious/long", "long", 6, |x| x.limits.memory = Some(10 * G));
+        for i in 0..6 {
+            start(&mut s, long, i, 10 * G);
+        }
+        let big = add_with(&mut s, "/precious/big", "big", 1, |x| x.limits.memory = Some(60 * G));
+        let mut scheduler = Scheduler::default();
+        assert_eq!(scheduler.decide(&s, &config(), &plenty(), 1400.0).waiting[&big], Reason::Memory);
+        (s, scheduler, long, big)
+    }
+
+    #[test]
+    fn only_jobs_that_end_in_time_pass_a_large_one() {
+        let of = |project: &str, name: &str, timeout: Option<f64>| {
+            let (mut s, mut scheduler, _, big) = a_large_job_waits();
+            // 10 GiB are free now and beside the large job later. A first job takes that room of later, but not of now.
+            let beside = add_with(&mut s, "/precious/beside", "beside", 1, |x| {
+                x.limits.memory = Some(5 * G);
+                x.limits.timeout = Some(1e6);
+            });
+            assert_eq!(count(&scheduler.decide(&s, &config(), &plenty(), 2100.0), beside), 1);
+            start(&mut s, beside, 0, 5 * G);
+            let more = add_with(&mut s, "/precious/beside", "more", 1, |x| x.limits.memory = Some(4 * G));
+            let id = add_with(&mut s, project, name, 1, |x| {
+                x.limits.memory = Some(4 * G);
+                x.limits.timeout = timeout;
+            });
+            // The large job itself becomes larger, so that nothing is left beside it.
+            s.runs.get_mut(&big).unwrap().limits.memory = Some(65 * G);
+            let d = scheduler.decide(&s, &config(), &plenty(), 2110.0);
+            assert_eq!((count(&d, big), count(&d, more)), (0, 0));
+            count(&d, id)
+        };
+        assert_eq!(of("/precious/short", "short", None), 1, "learned");
+        assert_eq!(of("/precious/new", "new", None), 0, "unknown");
+        assert_eq!(of("/precious/new", "new", Some(100.0)), 1, "a timeout is a prediction");
+        assert_eq!(of("/precious/new", "new", Some(1e6)), 0);
+        assert_eq!(of("/precious/long", "long2", None), 0, "about as long as the wait, or longer");
+    }
+
+    #[test]
+    fn long_jobs_may_use_what_a_large_one_leaves() {
+        let (mut s, mut scheduler, _, _) = a_large_job_waits();
+        let small = add_with(&mut s, "/precious/new", "new", 20, |x| x.limits.memory = Some(G));
+        let large = add_with(&mut s, "/precious/more", "more", 1, |x| x.limits.memory = Some(11 * G));
+        let d = scheduler.decide(&s, &config(), &plenty(), 2100.0);
+        assert_eq!(count(&d, small), 10, "70 - 60 GiB");
+        assert_eq!(count(&d, large), 0);
+        carry_out(&mut s, &d);
+        assert_eq!(count(&scheduler.decide(&s, &config(), &plenty(), 2110.0), small), 0, "the room is used only once");
+    }
+
+    #[test]
+    fn small_jobs_cannot_put_off_a_large_one_for_ever() {
+        let (mut s, mut scheduler, long, big) = a_large_job_waits();
+        scheduler.decide(&s, &config(), &plenty(), 2100.0);
+        let promised = scheduler.promised[&big];
+        assert!((2900.0..4500.0).contains(&promised), "{promised}");
+        let short = add_with(&mut s, "/precious/short", "short", 5000, |x| x.limits.memory = Some(5 * G));
+        // Two long jobs never end. The others leave gaps, which short jobs use only until the promised time.
+        (2..6).for_each(|i| end(&mut s, long, i, Cause::Ok));
+        let mut now = 2100.0;
+        while now < promised + 5000.0 {
+            let d = scheduler.decide(&s, &config(), &plenty(), now);
+            assert_eq!(count(&d, big), 0);
+            assert_eq!(scheduler.promised[&big], promised);
+            if now < promised - 100.0 {
+                assert!(count(&d, short) > 0, "{now}");
+            } else if now > promised {
+                assert_eq!(count(&d, short), 0, "{now}");
+            }
+            carry_out(&mut s, &d);
+            for item in s.runs[&short].running().collect::<Vec<_>>() {
+                end(&mut s, short, item, Cause::Ok);
+            }
+            now += 50.0;
+        }
+        end(&mut s, long, 0, Cause::Ok);
+        assert_eq!(count(&scheduler.decide(&s, &config(), &plenty(), now), big), 1);
+        assert!(scheduler.promised.is_empty());
     }
 
     #[test]

@@ -39,10 +39,12 @@ Medians of 20 seeds of 14 days, with the default settings:
 |---|---|---|---|
 | Session crashes per week | 2.0 | 1.5 | 0 |
 | Agents lost per week | 52.5 | 37.0 | 0 |
-| Useful work, % of the computer | 47.5 | 47.6 | 44.9 |
-| Median turnaround of an experiment, s | 1315 | 1529 | 2601 |
-| The same with `--patience 1e9` | | | 1750 |
+| Useful work, % of the computer | 47.5 | 47.6 | 47.6 |
+| Median turnaround of an experiment, s | 1315 | 1529 | 2012 |
 
-Batchli removes the crashes, but experiments take longer. Much of that comes from the setting `patience`: once a large
-job has waited for 600 s, nothing else starts until it fits. Without this rule the longest turnaround grows from 90215 s
-to 128558 s.
+Batchli removes the crashes, but experiments take longer. The simulation showed one reason: once a large job had waited
+for 600 s, nothing else started until it fit. Now other jobs may start if they should end in time, or fit beside it. On
+the same seeds this made the median turnaround 18 % shorter and the useful work 7 % larger; with 20 agents, 31 % and
+12 %. The longest turnaround grew by 2 % and 11 %, less than it varies between seeds.
+
+To compare two versions of the scheduler on the same seeds, run both with `--each`.
