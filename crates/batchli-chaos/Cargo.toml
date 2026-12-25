@@ -1,0 +1,9 @@
+[package]
+name = "batchli-chaos"
+description = "Simulates agents that overload one computer, with and without Batchli."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+batchli-core = { path = "../batchli-core" }

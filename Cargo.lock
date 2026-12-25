@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "batchli-chaos"
+version = "0.1.0"
+dependencies = [
+ "batchli-core",
+]
+
+[[package]]
 name = "batchli-core"
 version = "0.1.0"
 

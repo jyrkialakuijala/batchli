@@ -45,6 +45,22 @@ impl Random {
         }
     }
 
+    /// A uniform number in `[0, 1)`, with 53 random bits.
+    pub fn uniform(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Equally likely in every octave between the two positive limits: a density of 1/x.
+    pub fn log_uniform(&mut self, low: f64, high: f64) -> f64 {
+        low * (high / low).powf(self.uniform())
+    }
+
+    /// Standard normal, by the method of Box and Muller.
+    pub fn normal(&mut self) -> f64 {
+        let radius = (-2.0 * (1.0 - self.uniform()).ln()).sqrt();
+        radius * (std::f64::consts::TAU * self.uniform()).cos()
+    }
+
     /// Fisher-Yates shuffle.
     pub fn shuffle<T>(&mut self, values: &mut [T]) {
         for i in (1..values.len()).rev() {
@@ -89,6 +105,18 @@ mod tests {
         }
         // The standard deviation of each count is about 93.
         assert!(counts.iter().all(|&c| (9_500..10_500).contains(&c)), "{counts:?}");
+    }
+
+    #[test]
+    fn uniform_log_uniform_and_normal_have_the_right_moments() {
+        let mut r = Random::new(2);
+        let n = 100_000;
+        let mean = |f: &mut dyn FnMut() -> f64| (0..n).map(|_| f()).sum::<f64>() / f64::from(n);
+        assert!((mean(&mut || r.uniform()) - 0.5).abs() < 0.005);
+        // The logarithm to base 10 is uniform in 0..3.
+        assert!((mean(&mut || r.log_uniform(1.0, 1000.0).log10()) - 1.5).abs() < 0.02);
+        assert!(mean(&mut || r.normal()).abs() < 0.02);
+        assert!((mean(&mut || r.normal().powi(2)) - 1.0).abs() < 0.03);
     }
 
     #[test]
