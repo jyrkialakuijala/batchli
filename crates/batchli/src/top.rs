@@ -406,12 +406,14 @@ impl View {
     fn picture(&self, config: &Config, width: usize, colours: bool, chosen: Option<u64>) -> Picture {
         let width = width.min(WIDEST);
         let runs: Vec<&Run> = self.state.active().collect();
-        let (mut jobs, mut cap, mut cpus, mut used, mut busy) = (0, 0.0, 0, 0.0, 0.0);
+        let (mut jobs, mut tentative, mut cap, mut cpus, mut used, mut busy) = (0, 0, 0.0, 0, 0.0, 0.0);
         for (r, i) in runs.iter().flat_map(|r| r.running().map(move |i| (r, i))) {
             let Some(a) = r.attempt(i) else { continue };
             let u = self.uses.get(&(r.id, i, a.number)).copied().unwrap_or_default();
             jobs += 1;
-            cap += a.cap as f64;
+            // A tentative job uses what was granted to others.
+            tentative += usize::from(a.tentative);
+            cap += if a.tentative { 0.0 } else { a.cap as f64 };
             cpus += r.limits.cpus;
             used += u.memory.min(a.cap as f64);
             busy += u.busy;
@@ -426,6 +428,7 @@ impl View {
             (j, 0) => format!("{} running", plural(j, "job")),
             (j, w) => format!("{} running, {} waiting", plural(j, "job"), plural(w, "experiment")),
         };
+        let doing = if tentative > 0 { format!("{doing}, {tentative} tentative") } else { doing };
         line.add("Batchli  ", BOLD, width);
         line.add(&doing, "", width.saturating_sub(line.width + 10));
         line.to(width.saturating_sub(8));
@@ -440,7 +443,7 @@ impl View {
         let outside = (self.total - self.available).max(0.0);
         let bar = (width / 3).clamp(8, 40);
         for (name, solid, hatched, all, text) in [
-            ("Memory", used, cap - used, pool, format!("{} of {} GiB used, {} granted", gib(used), gib(pool), gib(cap))),
+            ("Memory", used, (cap - used).max(0.0), pool, format!("{} of {} GiB used, {} granted", gib(used), gib(pool), gib(cap))),
             ("Threads", busy, f64::from(cpus) - busy, threads, format!("{busy:.1} of {threads} busy, {cpus} granted")),
             (
                 "Computer",

@@ -25,6 +25,8 @@ pub struct Attempt {
     pub boot: String,
     /// The program version it started with: an update does not change what already runs.
     pub hash: Option<String>,
+    /// Its cap is not a part of the pool.
+    pub tentative: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -291,7 +293,7 @@ impl State {
                 let run = self.runs.get_mut(&id).ok_or("no such run")?;
                 match event {
                     Event::Extended { items, .. } => run.add_items(items),
-                    Event::Started { item, attempt, time, cap, boot, .. } => {
+                    Event::Started { item, attempt, time, cap, boot, tentative, .. } => {
                         let entry = &mut run.entries[*item as usize];
                         run.waiting.remove(&(rank(&entry.item.key), *item));
                         run.running.insert(*item);
@@ -302,6 +304,7 @@ impl State {
                             cap: *cap,
                             boot: boot.clone(),
                             hash: run.hash.clone(),
+                            tentative: *tentative,
                         });
                     }
                     Event::Held { kill, by, reason, time, .. } => {
@@ -490,7 +493,7 @@ pub(crate) mod testing {
 
     pub fn start(state: &mut State, run: u64, item: u32, cap: u64) -> u32 {
         let attempt = state.runs[&run].entries[item as usize].attempts + 1;
-        state.apply(&Event::Started { run, item, attempt, time: 2000.0, cap, boot: "b".into() }).unwrap();
+        state.apply(&Event::Started { run, item, attempt, time: 2000.0, cap, boot: "b".into(), tentative: false }).unwrap();
         attempt
     }
 
@@ -709,7 +712,7 @@ mod tests {
         let sub = submission(&s, "/p", "x", 1);
         let id = submit(&mut s, sub.clone());
         assert!(s.apply(&Event::Submitted(Box::new(sub))).is_err());
-        let started = |item, attempt| Event::Started { run: id, item, attempt, time: 1.0, cap: 1, boot: "b".into() };
+        let started = |item, attempt| Event::Started { run: id, item, attempt, time: 1.0, cap: 1, boot: "b".into(), tentative: false };
         assert!(s.apply(&started(5, 1)).is_err());
         assert!(s.apply(&started(0, 2)).is_err());
         let early = Ended { attempt: 1, ..ended(&s, id, 0, Cause::Ok) };
@@ -820,7 +823,7 @@ mod tests {
                     match random.below(12) {
                         0..=4 => {
                             let attempt = s.runs[&run].entries[item as usize].attempts + 1;
-                            Event::Started { run, item, attempt, time, cap: G, boot: "b".into() }
+                            Event::Started { run, item, attempt, time, cap: G, boot: "b".into(), tentative: false }
                         }
                         5..=8 => {
                             let causes = [Cause::Ok, Cause::Error, Cause::MemoryCap, Cause::Lost, Cause::OnRequest, Cause::Suspect];

@@ -53,12 +53,14 @@ impl View {
         self.state.apply(event)?;
         match event {
             Event::Submitted(s) if !self.projects.contains(&s.project) => self.projects.push(s.project.clone()),
-            Event::Started { run, item, time, cap, .. } => {
+            Event::Started { run, item, time, cap, tentative, .. } => {
                 let r = &self.state.runs[run];
                 let project = self.projects.iter().position(|p| *p == r.project).unwrap_or(0);
                 self.open.insert((*run, *item), self.spans.len());
                 let cpus = f64::from(r.limits.cpus);
-                self.spans.push(Span { project, start: *time, end: None, memory: *cap as f64, cpus });
+                // A tentative job uses what was granted to others.
+                let memory = if *tentative { 0.0 } else { *cap as f64 };
+                self.spans.push(Span { project, start: *time, end: None, memory, cpus });
             }
             Event::Ended(e) => {
                 if let Some(i) = self.open.remove(&(e.run, e.item)) {

@@ -55,7 +55,8 @@ pub struct Ended {
 pub enum Event {
     Submitted(Box<Submission>),
     Extended { run: u64, by: String, items: Vec<Vec<String>>, time: f64 },
-    Started { run: u64, item: u32, attempt: u32, time: f64, cap: u64, boot: String },
+    /// `tentative`: in memory that was granted to others, who did not use it. It is the first to go when they do.
+    Started { run: u64, item: u32, attempt: u32, time: f64, cap: u64, boot: String, tentative: bool },
     Ended(Box<Ended>),
     /// Stopped (can be resumed) or killed (for good).
     Held { run: u64, kill: bool, by: String, reason: String, time: f64 },
@@ -166,13 +167,12 @@ impl Event {
                 push_items(&mut m, items);
                 m
             }
-            Event::Started { run, item, attempt, time, cap, boot } => Message::new("started")
-                .with("run", run)
-                .with("index", item)
-                .with("attempt", attempt)
-                .with("time", time)
-                .with("cap", cap)
-                .with("boot", boot),
+            Event::Started { run, item, attempt, time, cap, boot, tentative } => {
+                let m = Message::new("started").with("run", run).with("index", item).with("attempt", attempt);
+                let mut m = m.with("time", time).with("cap", cap).with("boot", boot);
+                m.push_some("tentative", tentative.then_some(1));
+                m
+            }
             Event::Ended(e) => {
                 let mut m = Message::new("ended").with("run", e.run).with("index", e.item).with("attempt", e.attempt);
                 m.push("time", e.time);
@@ -239,6 +239,7 @@ impl Event {
                 attempt: m.number("attempt")?,
                 cap: m.number("cap")?,
                 boot: text(m, "boot")?,
+                tentative: m.get("tentative") == Some("1"),
             },
             "ended" => Event::Ended(Box::new(Ended {
                 run,
@@ -279,9 +280,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn promotions_round_trip() {
+    fn yes_and_no_round_trip() {
         for on in [true, false] {
             round_trip(Event::Promoted { run: 3, on, by: "human".into(), time: 1.5 });
+            round_trip(Event::Started { run: 1, item: 2, attempt: 3, time: 4.5, cap: 5, boot: "b".into(), tentative: on });
         }
     }
 
@@ -332,7 +334,7 @@ mod tests {
         let values = BTreeMap::from([("score".to_string(), "0.9".to_string()), ("note".to_string(), "a = b".to_string())]);
         for event in [
             Event::Extended { run: 1, by: "agent:2".into(), items: vec![vec!["x".into()]], time: 2.0 },
-            Event::Started { run: 1, item: 2, attempt: 3, time: 4.5, cap: 5, boot: "b".into() },
+            Event::Started { run: 1, item: 2, attempt: 3, time: 4.5, cap: 5, boot: "b".into(), tentative: false },
             Event::Ended(Box::new(Ended {
                 run: 1,
                 item: 2,

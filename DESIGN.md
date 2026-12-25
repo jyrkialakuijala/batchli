@@ -501,6 +501,21 @@ Illustration for 16 physical cores with 32 hardware threads, with a pool of 28 t
 
 The remaining 6e9 bytes are the budget of the contained group (5.4).
 
+**Tentative jobs.** Caps have margins, unknown programs get a generous first cap, and agents ask for too much: on the
+first recorded day 60 % of the granted memory was never used. When an item does not fit for want of memory, it may start
+tentatively, outside the sum of the caps:
+
+- *When:* what all running jobs should need, together with the new one, stays below 75 % of the pool, and the reserve of the
+  computer stays free with a margin. A running job counts with the largest need seen of its program; after 60 s an unknown one
+  counts with twice its use; one with `--mem` counts in full, because it may need file cache, which is not measured.
+- *Which:* items that may run twice, without a GPU, not `--exclusive`, and not predicted to take more than an hour.
+  They hold threads like all others, and may not delay a large job that waits.
+- *The end:* above 85 % of the pool, or when the computer's reserve is touched, the youngest go first, with the cause
+  `needs_room`. Such an item never starts tentatively again, so it cannot be ended for ever. The caps of tentative jobs
+  hold back no others, and the kernel prefers them if it is faster than the service.
+- *What it brought:* 40 replays of the first recorded day, with submissions shifted by up to 60 s, had a mean wait for the
+  first start of 49 s instead of 102 s, and it was shorter in 37 of them. Work lost to kills grew from about 24900 s to 30000 s.
+
 ### 6.5 Timing measurements
 
 Shares bound cycles, not interference: memory bandwidth, shared cache and heat are still shared. A job marked
