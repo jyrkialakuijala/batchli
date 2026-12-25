@@ -38,7 +38,10 @@ pub struct Ended {
     pub attempt: u32,
     pub time: f64,
     pub cause: Cause,
+    /// The exit code. After a signal that the job recorded, 128 more than its number, as in a shell.
     pub code: Option<i32>,
+    /// The signal that ended the program. Journals of the first days have only `code`.
+    pub signal: Option<i32>,
     pub peak: u64,
     pub elapsed: f64,
     pub cpu: f64,
@@ -172,6 +175,7 @@ impl Event {
                 m.push("time", e.time);
                 m.push("cause", e.cause);
                 m.push_some("code", e.code);
+                m.push_some("signal", e.signal);
                 m.push("peak", e.peak);
                 m.push("elapsed", e.elapsed);
                 m.push("cpu", e.cpu);
@@ -237,6 +241,7 @@ impl Event {
                 attempt: m.number("attempt")?,
                 cause: m.need("cause")?.parse()?,
                 code: m.parse("code")?,
+                signal: m.parse("signal")?,
                 peak: m.number("peak")?,
                 elapsed: m.number("elapsed")?,
                 cpu: m.number("cpu")?,
@@ -320,7 +325,8 @@ mod tests {
                 attempt: 3,
                 time: 0.1 + 0.2,
                 cause: Cause::MemoryCap,
-                code: Some(-9),
+                code: Some(137),
+                signal: Some(9),
                 peak: 6,
                 elapsed: 1e-9,
                 cpu: 1e9,

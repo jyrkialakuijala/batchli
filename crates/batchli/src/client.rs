@@ -394,12 +394,18 @@ fn finish(name: &str, look: &Message) -> i32 {
     let code = look.get("exit").and_then(|c| c.parse().ok());
     match (cause, look.get("state")) {
         ("ok", _) => return 0,
-        ("error", _) => {}
+        ("error", _) => {
+            if let Some(signal) = look.get("signal") {
+                eprintln!("batchli: {name} was ended by {signal}");
+            }
+        }
         ("memory_cap", _) => eprintln!(
             "batchli: {name} was ended because it reached its memory cap. It may have done part of its work. If it can \
              safely run again: batchli run --retries 3 ..., or give it more with --mem"
         ),
-        (cause, state) => eprintln!("batchli: {name} did not finish: {}", if cause.is_empty() { state.unwrap_or("") } else { cause }),
+        // The state tells who ended it.
+        ("" | "on_request", state) => eprintln!("batchli: {name} did not finish: {}", state.unwrap_or("")),
+        (cause, _) => eprintln!("batchli: {name} did not finish: {cause}"),
     }
     match code {
         Some(code) if code != 0 => code,
@@ -551,7 +557,7 @@ mod tests {
         assert_eq!(wait_code(&m("state", "done")), 0);
         assert_eq!(wait_code(&m("count_reached", "1").with("state", "running")), 0);
         assert_eq!(wait_code(&m("time_limit_reached", "1").with("state", "running")), TIME_LIMIT);
-        for state in ["failed", "killed", "stopped", "waiting"] {
+        for state in ["failed", "killed with batchli kill by human", "stopped", "waiting"] {
             assert_eq!(wait_code(&m("state", state)), FAILED);
         }
         assert_eq!(wait_code(&Message::new("error")), FAILED);
@@ -563,7 +569,7 @@ mod tests {
         assert_eq!(finish("x", &look("ok", "0")), 0);
         assert_eq!(finish("x", &look("error", "7")), 7);
         assert_eq!(finish("x", &Message::new("look").with("cause", "memory_cap")), FAILED);
-        assert_eq!(finish("x", &Message::new("look").with("state", "killed")), FAILED);
+        assert_eq!(finish("x", &Message::new("look").with("state", "killed with batchli kill by human")), FAILED);
     }
 
     #[test]

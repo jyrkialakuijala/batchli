@@ -1,6 +1,7 @@
 //! Why an attempt ended, and what happens next. The one table of outcomes (DESIGN.md, 5.5).
 
 use crate::estimate::LEAST_CAP;
+use crate::message::Message;
 use std::fmt;
 use std::str::FromStr;
 
@@ -49,6 +50,26 @@ impl FromStr for Cause {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
         NAMES.iter().find(|(_, n)| *n == s).map(|(c, _)| *c).ok_or_else(|| format!("no cause {s:?}"))
+    }
+}
+
+/// The names of the signals 1 to 31 on Linux.
+const SIGNALS: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT",
+    "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+];
+
+/// A signal by its name, such as `SIGKILL`.
+pub fn signal_name(signal: i32) -> String {
+    let name = usize::try_from(signal).ok().and_then(|s| SIGNALS.get(s.checked_sub(1)?));
+    name.map_or_else(|| format!("signal {signal}"), |n| format!("SIG{n}"))
+}
+
+/// How the program itself ended: by a signal, or with an exit code.
+pub fn push_end(m: &mut Message, code: Option<i32>, signal: Option<i32>) {
+    match signal {
+        Some(s) => m.push("signal", signal_name(s)),
+        None => m.push_some("exit", code),
     }
 }
 
@@ -134,6 +155,13 @@ pub fn next(cause: Cause, f: &Facts) -> Next {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signals_have_names() {
+        let names = [1, 9, 11, 15, 31].map(signal_name);
+        assert_eq!(names, ["SIGHUP", "SIGKILL", "SIGSEGV", "SIGTERM", "SIGSYS"]);
+        assert_eq!([0, -1, 34].map(signal_name), ["signal 0", "signal -1", "signal 34"]);
+    }
     const G: u64 = 1 << 30;
 
     fn item() -> Facts {

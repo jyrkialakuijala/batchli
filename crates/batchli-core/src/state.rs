@@ -47,6 +47,7 @@ pub struct Last {
     pub time: f64,
     pub cause: Cause,
     pub code: Option<i32>,
+    pub signal: Option<i32>,
     pub peak: u64,
     pub elapsed: f64,
     pub cpu: f64,
@@ -125,16 +126,18 @@ impl Run {
     pub fn killed(&self) -> bool {
         self.hold.as_ref().is_some_and(|h| h.kill)
     }
-    pub fn state_name(&self) -> &'static str {
-        match (&self.hold, self.ended()) {
-            (Some(h), true) if h.kill => "killed",
+    /// One word, except after `batchli kill`: "killed" alone could also mean a signal from somewhere else.
+    pub fn state_name(&self) -> String {
+        let word = match (&self.hold, self.ended()) {
+            (Some(h), true) if h.kill => return format!("killed with batchli kill by {}", h.by),
             (Some(_), true) => "stopped",
             (Some(_), false) => "stopping",
             (None, true) if self.failed > 0 => "failed",
             (None, true) => "done",
             (None, false) if self.running.is_empty() => "waiting",
             (None, false) => "running",
-        }
+        };
+        word.to_string()
     }
     /// The command for one item, with the service's copy of the program in place.
     pub fn command(&self, item: u32) -> Result<Vec<String>, String> {
@@ -300,9 +303,10 @@ impl State {
                         });
                     }
                     Event::Held { kill, by, reason, time, .. } => {
-                        // A later stop does not turn a kill into something that can be resumed.
-                        let kill = *kill || run.killed();
-                        run.hold = Some(Hold { kill, by: by.clone(), reason: reason.clone(), time: *time });
+                        // A later stop does not turn a kill into something that can be resumed, nor change who did it.
+                        if *kill || !run.killed() {
+                            run.hold = Some(Hold { kill: *kill, by: by.clone(), reason: reason.clone(), time: *time });
+                        }
                     }
                     Event::Resumed { .. } => run.hold = None,
                     Event::Retried { .. } => {
@@ -415,6 +419,7 @@ impl State {
             time: e.time,
             cause: e.cause,
             code: e.code,
+            signal: e.signal,
             peak: e.peak,
             elapsed: e.elapsed,
             cpu: e.cpu,
@@ -489,6 +494,7 @@ pub(crate) mod testing {
             time: 2010.0,
             cause,
             code: None,
+            signal: None,
             peak: G,
             elapsed: 10.0,
             cpu: 9.0,
@@ -525,14 +531,14 @@ mod tests {
         let mut s = State::default();
         let sub = submission(&s, "/p", "x", 2);
         let id = submit(&mut s, sub);
-        assert_eq!((s.runs[&id].state_name(), s.runs[&id].waiting()), ("waiting", 2));
+        assert_eq!((s.runs[&id].state_name().as_str(), s.runs[&id].waiting()), ("waiting", 2));
         start(&mut s, id, 0, G);
-        assert_eq!((s.runs[&id].state_name(), s.runs[&id].running().len()), ("running", 1));
+        assert_eq!((s.runs[&id].state_name().as_str(), s.runs[&id].running().len()), ("running", 1));
         end(&mut s, id, 0, Cause::Ok);
         start(&mut s, id, 1, G);
         assert_eq!(s.active().count(), 1);
         end(&mut s, id, 1, Cause::Ok);
-        assert_eq!((s.runs[&id].state_name(), s.runs[&id].done), ("done", 2));
+        assert_eq!((s.runs[&id].state_name().as_str(), s.runs[&id].done), ("done", 2));
         assert_eq!(s.active().count(), 0);
     }
 
@@ -596,7 +602,7 @@ mod tests {
         start(&mut s, id, 0, G);
         end(&mut s, id, 0, Cause::MemoryCap);
         assert_eq!(s.runs[&id].entries[0].cap, Some(2 * G));
-        assert_eq!(s.runs[&id].state_name(), "waiting");
+        assert_eq!(s.runs[&id].state_name().as_str(), "waiting");
         assert!(s.estimate(&s.runs[&id]).unwrap().largest() >= G);
         // The raised cap survives an interruption for another reason.
         start(&mut s, id, 0, 2 * G);
@@ -613,7 +619,7 @@ mod tests {
             start(&mut s, id, i as u32, G);
             end(&mut s, id, i as u32, cause);
         }
-        assert_eq!((s.runs[&id].state_name(), s.runs[&id].failed), ("failed", 2));
+        assert_eq!((s.runs[&id].state_name().as_str(), s.runs[&id].failed), ("failed", 2));
         s.apply(&Event::Retried { run: id, by: "agent:1".into(), time: 1.0 }).unwrap();
         assert_eq!((s.runs[&id].failed, s.runs[&id].waiting(), s.runs[&id].done), (0, 2, 1));
         start(&mut s, id, 1, G);
@@ -658,12 +664,12 @@ mod tests {
         let id = submit(&mut s, sub);
         start(&mut s, id, 0, G);
         s.apply(&held(id, false)).unwrap();
-        assert_eq!(s.runs[&id].state_name(), "stopping");
+        assert_eq!(s.runs[&id].state_name().as_str(), "stopping");
         end(&mut s, id, 0, Cause::OnRequest);
-        assert_eq!(s.runs[&id].state_name(), "stopped");
+        assert_eq!(s.runs[&id].state_name().as_str(), "stopped");
         assert_eq!(s.active().count(), 0);
         s.apply(&Event::Resumed { run: id, by: "human".into(), time: 1.0 }).unwrap();
-        assert_eq!((s.runs[&id].state_name(), s.runs[&id].waiting()), ("waiting", 3));
+        assert_eq!((s.runs[&id].state_name().as_str(), s.runs[&id].waiting()), ("waiting", 3));
         assert_eq!(s.active().count(), 1);
     }
 
@@ -674,7 +680,7 @@ mod tests {
         let id = submit(&mut s, sub);
         s.apply(&held(id, true)).unwrap();
         s.apply(&held(id, false)).unwrap();
-        assert_eq!(s.runs[&id].state_name(), "killed");
+        assert_eq!(s.runs[&id].state_name().as_str(), "killed with batchli kill by human");
     }
 
     #[test]
@@ -686,7 +692,7 @@ mod tests {
         assert_eq!(s.runs[&id].command(0).unwrap(), ["./g", "{}"]);
         start(&mut s, id, 0, G);
         end(&mut s, id, 0, Cause::Lost);
-        assert_eq!(s.runs[&id].state_name(), "failed");
+        assert_eq!(s.runs[&id].state_name().as_str(), "failed");
     }
 
     #[test]

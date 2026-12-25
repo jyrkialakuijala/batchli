@@ -1,7 +1,7 @@
 //! Short reports for agents and people. The last line, `next=`, is always a safe next step.
 
 use crate::message::Message;
-use crate::outcome::Cause;
+use crate::outcome::{push_end, signal_name, Cause};
 use crate::report::is_number;
 use crate::schedule::Reason;
 use crate::state::{Run, State, Status};
@@ -48,7 +48,10 @@ pub fn results(state: &State, run: &Run, waiting: Option<Reason>, now: f64) -> M
         m.push("failed", run.failed);
     }
     if let Some(hold) = &run.hold {
-        m.push(if hold.kill { "killed_by" } else { "stopped_by" }, &hold.by);
+        // After a kill, the state itself tells by whom.
+        if !(hold.kill && run.ended()) {
+            m.push(if hold.kill { "kill_requested_by" } else { "stopped_by" }, &hold.by);
+        }
         if !hold.reason.is_empty() {
             m.push("reason", &hold.reason);
         }
@@ -89,7 +92,9 @@ pub fn results(state: &State, run: &Run, waiting: Option<Reason>, now: f64) -> M
         for (k, v) in &entry.values {
             m.push(k, v);
         }
-        m.push_some("exit", entry.last.as_ref().and_then(|l| l.code));
+        if let Some(last) = &entry.last {
+            push_end(&mut m, last.code, last.signal);
+        }
     }
     if let Some(old) = state.previous(run).filter(|_| run.has_items) {
         compare(&mut m, run, old);
@@ -207,7 +212,7 @@ pub fn status(state: &State, waiting: &BTreeMap<u64, Reason>, now: f64) -> Messa
 
 /// All results as a table: one line per item, with tabs between columns.
 pub fn table(run: &Run) -> String {
-    let own = ["batchli_state", "batchli_cause", "batchli_attempts", "batchli_exit", "batchli_elapsed", "batchli_cpu", "batchli_peak_memory", "batchli_program"];
+    let own = ["batchli_state", "batchli_cause", "batchli_attempts", "batchli_exit", "batchli_signal", "batchli_elapsed", "batchli_cpu", "batchli_peak_memory", "batchli_program"];
     let keys: std::collections::BTreeSet<&str> = run.entries.iter().flat_map(|e| e.values.keys().map(String::as_str)).collect();
     let clean = |s: &str| crate::message::escape(s);
     let mut out = String::from("item");
@@ -234,7 +239,8 @@ pub fn table(run: &Run) -> String {
             state.to_string(),
             show(last.map(|l| l.cause.to_string())),
             e.attempts.to_string(),
-            show(last.and_then(|l| l.code).map(|c| c.to_string())),
+            show(last.filter(|l| l.signal.is_none()).and_then(|l| l.code).map(|c| c.to_string())),
+            show(last.and_then(|l| l.signal).map(signal_name)),
             show(last.map(|l| number(l.elapsed))),
             show(last.map(|l| number(l.cpu))),
             show(last.map(|l| l.peak.to_string())),
@@ -343,7 +349,7 @@ mod tests {
         assert_eq!(of(&s, id).get("reason"), Some("worse"));
         s.apply(&held("human", true)).unwrap();
         let m = of(&s, id);
-        assert_eq!(m.get("killed_by"), Some("human"));
+        assert_eq!((m.get("state"), m.get("killed_by")), (Some("killed with batchli kill by human"), None));
         assert!(m.get("next").unwrap().contains("Do not submit it again"));
         assert!(!m.get("next").unwrap().contains("--force"));
     }
@@ -361,7 +367,7 @@ mod tests {
         assert_eq!(m.get("waiting_for"), Some("memory"));
         s.apply(&Event::Held { run: a, kill: true, by: "agent:1".into(), reason: String::new(), time: 1.0 }).unwrap();
         let m = results(&s, &s.runs[&b], Some(Reason::After), 0.0);
-        assert_eq!(m.get("waiting_for"), Some("first, which was killed"));
+        assert_eq!(m.get("waiting_for"), Some("first, which was killed with batchli kill by agent:1"));
     }
 
     #[test]

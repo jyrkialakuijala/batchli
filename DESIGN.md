@@ -369,6 +369,10 @@ The service also looks for large processes outside every known group and reports
   none under memory pressure), then the kernel kills the group. Unpublished output is discarded; checkpoints are kept.
 - **Kill:** the kernel kills the group at once.
 
+**The end is told exactly.** A program that a signal ended is shown with the name of the signal, such as `signal=SIGSEGV`,
+and any other with `exit=` and its code. The state of a run after `batchli kill` is `killed with batchli kill by
+agent:42`. The word "killed" alone is not used as a state, because it does not tell by what or by whom.
+
 **The one table of outcomes.** Other sections refer to it, and `batchli-core` implements it as one function. "Requeue"
 applies only to restartable jobs; others are reported as failed with the cause. If the service ended a job, its reason
 counts, whatever the exit code.

@@ -17,7 +17,7 @@ use batchli_core::event::{read_limits, read_template, Ended, Event, Submission, 
 use batchli_core::hash::{hash64, item_seed};
 use batchli_core::items::{check_name, Item, MAX_ITEMS};
 use batchli_core::message::Message;
-use batchli_core::outcome::{classify, Cause, Evidence};
+use batchli_core::outcome::{classify, push_end, signal_name, Cause, Evidence};
 use batchli_core::report::Reports;
 use batchli_core::schedule::{cap, Config, Measured, Reason, Scheduler};
 use batchli_core::state::{Run, State};
@@ -539,7 +539,7 @@ impl<L: Launcher> Service<L> {
                     let _ = fs::remove_dir_all(folder.join("output.partial"));
                 }
                 let mut line = self.about("end", key).with("cause", e.cause);
-                line.push_some("exit", e.code);
+                push_end(&mut line, e.code, e.signal);
                 let line = line.with("elapsed", e.elapsed).with("cpu", e.cpu).with("peak_memory", e.peak);
                 let line = line.with("run_state", self.state.runs[&key.0].state_name());
                 self.note(key.0, Level::Info, &line, now);
@@ -561,6 +561,10 @@ impl<L: Launcher> Service<L> {
             ended_by_us: ours,
             signalled: record.signal.is_some(),
         });
+        // Without a record the first process of the job is gone too. The kernel, for memory, and the service end a whole
+        // job with SIGKILL.
+        let all_ended = end.record.is_none() && (end.memory_kill || ours.is_some());
+        let signal = record.signal.or(all_ended.then_some(libc::SIGKILL));
         let mut reports = Reports::default();
         // The end of a very long log is enough: the last value of a key counts.
         for name in ["stderr", "reports"] {
@@ -590,6 +594,7 @@ impl<L: Launcher> Service<L> {
             time: now,
             cause,
             code: record.exit.or(record.signal.map(|s| 128 + s)),
+            signal,
             peak: used.peak.max(record.peak).min(attempt.cap),
             elapsed: (ended - attempt.started).max(0.0),
             cpu: used.cpu.max(record.cpu),
@@ -714,6 +719,7 @@ impl<L: Launcher> Service<L> {
             time: now,
             cause: Cause::NotStarted,
             code: None,
+            signal: None,
             peak: 0,
             elapsed: 0.0,
             cpu: 0.0,
@@ -805,7 +811,7 @@ impl<L: Launcher> Service<L> {
                 self.not_ended_by_human(run, &by)?;
                 if self.state.runs[&run].killed() && by != "human" {
                     let hint = format!("To start again from the beginning: batchli rerun {name}");
-                    return Err(error("killed", format!("{name} was killed, which is for good"), hint));
+                    return Err(error("killed", format!("{name} was {}, which is for good", self.state.runs[&run].state_name()), hint));
                 }
                 let r = &self.state.runs[&run];
                 if !r.secrets.is_empty() && r.killed() && r.waiting() > 0 {
@@ -1145,7 +1151,7 @@ impl<L: Launcher> Service<L> {
         m.push("attempt", entry.attempts);
         if let (Some(last), None) = (&entry.last, run.attempt(index)) {
             m.push("cause", last.cause);
-            m.push_some("exit", last.code);
+            push_end(&mut m, last.code, last.signal);
             if last.cause == Cause::MemoryCap {
                 m.push("peak_memory", last.peak);
             }
@@ -1163,7 +1169,11 @@ impl<L: Launcher> Service<L> {
         for (i, entry) in failed.take(FAILURES) {
             let folder = attempt_folder(&self.root, run, i as u32, entry.attempts);
             let line = tail(&folder.join("stderr"), 4096).map(|(text, _)| last_line(&text)).unwrap_or_default();
-            let exit = entry.last.as_ref().and_then(|l| l.code).map_or(String::new(), |c| format!(" exit={c}"));
+            let exit = match entry.last.as_ref().map(|l| (l.signal, l.code)) {
+                Some((Some(s), _)) => format!(" signal={}", signal_name(s)),
+                Some((None, Some(c))) => format!(" exit={c}"),
+                _ => String::new(),
+            };
             let batchli_core::state::Status::Failed(cause) = entry.status else { continue };
             let what = format!("cause={cause}{exit} last_line={line}");
             // Messages that differ only in numbers are of one kind.
@@ -1209,7 +1219,9 @@ impl<L: Launcher> Service<L> {
         }
         if run.ended() {
             m.push_some("cause", entry.last.as_ref().map(|l| l.cause));
+            // The client ends with this code itself, also after a signal.
             m.push_some("exit", entry.last.as_ref().and_then(|l| l.code));
+            m.push_some("signal", entry.last.as_ref().and_then(|l| l.signal).map(signal_name));
         }
         Ok(m)
     }
@@ -1493,7 +1505,7 @@ mod tests {
             b.tick();
             b.tick();
             assert_eq!(b.fake.0.borrow().started.len(), 3, "nothing started again");
-            has(&b.verb("results", "x", "agent:1"), "state", if verb == "kill" { "killed" } else { "stopped" });
+            has(&b.verb("results", "x", "agent:1"), "state", if verb == "kill" { "killed with batchli kill by agent:1" } else { "stopped" });
         }
     }
 
@@ -1619,7 +1631,7 @@ mod tests {
         b.tick();
         for verb in ["results", "logs"] {
             let m = b.verb(verb, "second", "agent:1");
-            assert!(m.get("next").unwrap().ends_with("first was killed. See: batchli logs first"), "{m:?}");
+            assert!(m.get("next").unwrap().ends_with("first was killed with batchli kill by agent:1. See: batchli logs first"), "{m:?}");
         }
         assert!(b.verb("logs", "second", "agent:1").all("history").any(|h| h.contains("verb=run")));
     }
@@ -1805,6 +1817,32 @@ mod tests {
     }
 
     #[test]
+    fn the_end_tells_the_signal_or_who_used_batchli_kill() {
+        let mut b = Bench::new();
+        b.ask(run("crash", &["a"]));
+        b.tick();
+        let record = Record { signal: Some(11), ..Record::default() };
+        b.end(&b.running()[0], End { record: Some(record), ..End::default() });
+        b.tick();
+        let ask = |b: &mut Bench, name: &str| b.ask(request("logs", "agent:1").with("name", name).with("item", "a"));
+        let m = ask(&mut b, "crash");
+        assert_eq!((m.get("cause"), m.get("signal"), m.get("exit")), (Some("error"), Some("SIGSEGV"), None));
+        let all = b.verb("logs", "crash", "agent:1");
+        assert!(all.get("failure").unwrap().contains("signal=SIGSEGV"), "{all:?}");
+        assert!(b.run_log(1).contains("signal=SIGSEGV"));
+
+        b.ask(run("sweep", &["a"]));
+        b.tick();
+        b.verb("kill", "sweep", "agent:2");
+        b.verb("kill", "sweep", "agent:1");
+        b.end(&b.running()[0], End::default());
+        b.tick();
+        has(&b.verb("results", "sweep", "agent:1"), "state", "killed with batchli kill by agent:1");
+        let m = ask(&mut b, "sweep");
+        assert_eq!((m.get("cause"), m.get("signal")), (Some("on_request"), Some("SIGKILL")));
+    }
+
+    #[test]
     fn a_memory_kill_is_repeated_with_twice_the_cap() {
         let mut b = Bench::new();
         b.ask(run("x", &["a"]));
@@ -1920,7 +1958,7 @@ mod tests {
         assert_eq!(b.fake.0.borrow().killed.len(), 1);
         b.end(&b.running()[0], End::default());
         b.tick();
-        has(&b.verb("results", "x", "agent:1"), "state", "killed");
+        has(&b.verb("results", "x", "agent:1"), "state", "killed with batchli kill by agent:1");
         has(&b.verb("resume", "x", "agent:1"), "error", "killed");
         assert!(b.running().is_empty());
         // Submitting it again starts a new generation.
@@ -2075,7 +2113,7 @@ mod tests {
         b.verb("kill", "a", "agent:1");
         b.tick();
         let m = b.service.waited(&Waiter { run: 2, count: None, deadline: None }, b.now).unwrap();
-        has(&m, "waiting_for", "a, which was killed");
+        has(&m, "waiting_for", "a, which was killed with batchli kill by agent:1");
     }
 
     #[test]
@@ -2319,12 +2357,12 @@ mod tests {
         }
         b.verb("stop", "x", "agent:1");
         has(&b.verb("kill", "x", "agent:2"), "error", "not_yours");
-        has(&b.verb("kill", "x", "agent:1"), "state", "killed");
+        has(&b.verb("kill", "x", "agent:1"), "state", "killed with batchli kill by agent:1");
         has(&b.verb("resume", "x", "agent:1"), "error", "killed");
         b.verb("stop", "y", "human");
         has(&b.verb("kill", "y", "agent:1"), "error", "ended_by_human");
         has(&b.verb("results", "y", "agent:1"), "stopped_by", "human");
-        has(&b.verb("kill", "y", "human"), "state", "killed");
+        has(&b.verb("kill", "y", "human"), "state", "killed with batchli kill by human");
         // Finished work is not turned into killed work.
         b.ask(run("z", &["a"]));
         b.finish_all();
