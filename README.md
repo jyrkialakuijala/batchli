@@ -67,6 +67,31 @@ systemctl --user enable --now batchli-relay.service
 batchli-relay link                                   # prints the address, which works on this computer only
 ```
 
+## When memory runs out
+
+A shortage of memory should end jobs, not the queue:
+
+- **Every job has its own cap, and no swap.** The kernel ends only the job that exceeds its cap. If the job may be
+  restarted, it returns to the queue with a larger cap.
+- **All jobs together have a cap** (`pool_memory`), and the service runs outside their group.
+- **The service watches the free memory.** No job starts unless `reserve_memory` stays free. Below 4 % of the
+  computer's memory (or half of `reserve_memory`, if that is less), it ends restartable jobs one at a time and puts them
+  back in the queue.
+- **If the kernel must choose, it takes jobs first.** Their `OOMScoreAdjust` is 500, and that of the service is 100, the
+  lowest value possible without administrator rights. While no jobs run, a program outside Batchli with the value 0 is
+  chosen before the service only if it uses more than about 10 % of memory and swap.
+- **Jobs outlive the service.** If it ends, they go on; systemd starts it again, and it reads the queue from its journal
+  and takes over the running jobs.
+
+After 5 starts within 10 minutes systemd gives up. Running jobs then still finish, but no new ones start until you
+start the service by hand:
+
+```
+systemctl --user status batchlid                     # is it running, and if not, why
+systemctl --user reset-failed batchlid               # clear the count of failures
+systemctl --user start batchlid
+```
+
 ## Documents
 
 | Document | Read it for |
