@@ -1,0 +1,12 @@
+[package]
+name = "batchli-view"
+description = "The page that shows the queue: replays the journal with the rules of batchli-core, compiled to WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+batchli-core = { path = "../batchli-core" }

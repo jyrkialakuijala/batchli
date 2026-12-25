@@ -3,9 +3,10 @@
 Batchli will run the computations of people and AI agents on one Linux workstation and a few helper computers, without
 letting them take the workstation down.
 
-> **Status: early code, not ready for use.** The first version of the service and its commands passes its unit tests and
-> has run thousands of tiny jobs, but no real experiments yet. Helpers and the timeline do not exist yet. What can be
-> used today is [baseline/](baseline/README.md): protection with stock systemd settings and two small scripts.
+> **Status: early code, in first real use.** The first version of the service and its commands passes its unit tests and
+> has run thousands of tiny jobs, but few real experiments yet. Helpers do not exist yet. A
+> page in the browser shows allocations and progress, without planned work or controls. Protection
+> with stock systemd settings and two small scripts is in [baseline/](baseline/README.md).
 
 The name means a small batch processing system: *-li* is a Swiss German diminutive.
 
@@ -38,6 +39,34 @@ batchli stop generate --reason "no longer relevant"               # stop, and ke
 batchli resume generate                                           # continue after all
 ```
 
+## Install
+
+No administrator rights are needed. Every setting in `service/config.example` is optional.
+
+```
+cargo build --release
+install -m755 target/release/batchli target/release/batchlid ~/.local/bin/
+mkdir -p ~/.config/batchli ~/.config/systemd/user
+cp service/batchlid.service service/batchli.slice ~/.config/systemd/user/
+cp --update=none service/config.example ~/.config/batchli/config
+loginctl enable-linger                               # start at boot, not at login
+systemctl --user daemon-reload
+systemctl --user enable --now batchlid.service       # after an update: systemctl --user restart batchlid
+```
+
+The page that shows allocations and progress needs Python, and Rust with the target `wasm32-unknown-unknown`:
+
+```
+crates/batchli-view/build                            # or: RUST_WASM=/path/of/another/rust crates/batchli-view/build
+mkdir -p ~/.local/share/batchli-relay
+cp -r crates/batchli-view/{batchli-relay,page} ~/.local/share/batchli-relay/
+ln -sf ~/.local/share/batchli-relay/batchli-relay ~/.local/bin/
+cp service/batchli-relay.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now batchli-relay.service
+batchli-relay link                                   # prints the address, which works on this computer only
+```
+
 ## Documents
 
 | Document | Read it for |
@@ -57,6 +86,13 @@ batchli resume generate                                           # continue aft
 4. **Visibility:** the timeline, in the terminal and in the browser
 5. **Elasticity:** jobs that grow and shrink while they run
 6. **Learning:** better predictions of time, memory and results
+
+## Reviewed with Lenses
+
+The design was reviewed twice with [Lenses](https://github.com/jyrkialakuijala/lenses), which looks at a project through
+many narrow expert viewpoints and turns what they find into a prioritized list of work. Before the first line of code,
+25 and then 30 viewpoints reported 195 findings, which came down to 117 problems. What was done about each is in the
+[first](docs/review-2026-12-24-disposition.md) and [second](docs/review-2026-12-24-b-disposition.md) disposition.
 
 ## Taking part
 

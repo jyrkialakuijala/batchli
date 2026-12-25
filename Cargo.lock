@@ -15,6 +15,13 @@ name = "batchli-core"
 version = "0.1.0"
 
 [[package]]
+name = "batchli-view"
+version = "0.1.0"
+dependencies = [
+ "batchli-core",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"

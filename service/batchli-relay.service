@@ -1,0 +1,14 @@
+# The page that shows the queue, on this computer only. Its address: batchli-relay link
+[Unit]
+Description=Page of Batchli
+
+[Service]
+Type=exec
+ExecStart=%h/.local/share/batchli-relay/batchli-relay
+Restart=on-failure
+RestartSec=5
+Nice=10
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

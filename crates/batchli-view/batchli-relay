@@ -1,0 +1,176 @@
+#!/usr/bin/python3 -I
+"""batchli-relay: serves the page that shows the queue, on this computer only (DESIGN.md, section 11).
+
+It only reads: the journal without the variables of environments, the control groups of the jobs, and `status`.
+It needs nothing but Python, and does nothing while no page is open. `batchli-relay link` prints the address.
+"""
+import glob, hmac, json, os, re, secrets, socket, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+HOME = os.path.expanduser("~")
+STORAGE = os.environ.get("BATCHLI_STORAGE", f"{HOME}/.local/state/batchli")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+SOCKET = os.environ.get("BATCHLI_SOCKET", f"{RUNTIME}/batchli.sock")
+CONFIG = os.environ.get("BATCHLI_CONFIG", f"{HOME}/.config/batchli/config")
+PAGE = os.environ.get("BATCHLI_PAGE", os.path.join(os.path.dirname(os.path.realpath(__file__)), "page"))
+TOKEN_FILE = f"{HOME}/.local/state/batchli-relay/token"
+PORT = int(os.environ.get("BATCHLI_PORT", "8377"))
+SLICE = f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/batchli.slice"
+FILES = {"": ("page.html", "text/html; charset=utf-8"), "view.js": ("view.js", "text/javascript; charset=utf-8"),
+         "view.wasm": ("view.wasm", "application/wasm")}
+CHUNK = 4 << 20  # bytes of the journal in one reply
+UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+
+
+def token():
+    """The secret part of the address. It is kept, so that the address stays the same."""
+    try:
+        with open(TOKEN_FILE) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(TOKEN_FILE), mode=0o700, exist_ok=True)
+        new = secrets.token_urlsafe(24)
+        with open(os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(new)
+        return new
+
+
+def text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def numbers(content):
+    return {k: int(v) for k, v in re.findall(r"^(\w+):?\s+(\d+)", content, re.M)}
+
+
+def journal(start):
+    """Complete lines from byte `start`, without variables, and where the next part starts."""
+    with open(f"{STORAGE}/journal", "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        if start > size:
+            return b"", 0  # another journal: the page starts again
+        f.seek(start)
+        data = f.read(CHUNK)
+        while data and b"\n" not in data and (more := f.read(CHUNK)):
+            data += more
+    data = data[:data.rfind(b"\n") + 1]
+    lines = (b"\t".join(x for x in line.split(b"\t") if not x.startswith((b"env=", b"secret="))) for line in data.split(b"\n"))
+    return b"\n".join(lines), start + len(data)
+
+
+def status():
+    """The unfinished runs as the service describes them, or why it does not answer."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(3)
+            s.connect(SOCKET)
+            s.sendall(b"status\n\n")
+            reply = b""
+            while not reply.endswith(b"\n\n") and (part := s.recv(1 << 16)):
+                reply += part
+        return [line[4:] for line in reply.decode(errors="replace").split("\n") if line.startswith("run=")], ""
+    except OSError as e:
+        return [], str(e)
+
+
+def pool(total):
+    """The limits: those the service told at its start, and the reserve from the settings."""
+    limits = {"memory": total // 10 * 7, "cpus": os.cpu_count(), "reserve": total // 10}
+    for key, value, unit in re.findall(r"^\s*(\w+)\s*=\s*(\d+)([KMGT]?)", text(CONFIG), re.M):
+        name = {"pool_memory": "memory", "pool_cpus": "cpus", "reserve_memory": "reserve"}.get(key)
+        if name:
+            limits[name] = int(value) * UNITS[unit]
+    started = re.findall(r"service_started\t.*?pool_memory=(\d+)\tpool_cpus=(\d+)", text(f"{STORAGE}/log"))
+    if started:
+        limits["memory"], limits["cpus"] = map(int, started[-1])
+    return limits
+
+
+def now():
+    memory = numbers(text("/proc/meminfo"))
+    total = memory["MemTotal"] << 10
+    jobs = {}
+    for folder in glob.glob(f"{SLICE}/batchli-*.service"):
+        stat, cpu = numbers(text(f"{folder}/memory.stat")), numbers(text(f"{folder}/cpu.stat"))
+        if stat and cpu:
+            needed = stat.get("anon", 0) + stat.get("shmem", 0) + stat.get("kernel", 0) - stat.get("slab_reclaimable", 0)
+            unit = os.path.basename(folder)[:-len(".service")].split("-", 2)[2]
+            jobs[unit] = {"memory": max(0, needed), "cpu": cpu["usage_usec"] * 1e-6}
+    runs, problem = status()
+    disk = os.statvfs(STORAGE)
+    return {"time": time.time(), "total": total, "available": memory["MemAvailable"] << 10, "cpus": os.cpu_count(),
+            "load": os.getloadavg()[0], "disk_free": disk.f_bavail * disk.f_frsize, "pool": pool(total), "jobs": jobs,
+            "status": runs, "problem": problem, "journal": os.path.getsize(f"{STORAGE}/journal")}
+
+
+class Cache:
+    """Several open pages cost no more than one."""
+    lock, made, value = threading.Lock(), 0.0, b""
+
+    @classmethod
+    def now(cls):
+        with cls.lock:
+            if time.monotonic() - cls.made > 1:
+                cls.value, cls.made = json.dumps(now()).encode(), time.monotonic()
+            return cls.value
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 20
+    secret = b""
+
+    def do_GET(self):
+        hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+        url = urlsplit(self.path)
+        parts = url.path.split("/", 2)
+        # The name in `Host` stops websites that point their own name at this computer.
+        allowed = (self.headers.get("Host") in hosts and len(parts) == 3
+                   and hmac.compare_digest(parts[1].encode(), self.secret)
+                   and self.headers.get("Sec-Fetch-Site", "none") in ("none", "same-origin"))
+        if not allowed:
+            return self.reply(403, "text/plain", b"The address is not complete. See: batchli-relay link\n")
+        try:
+            if parts[2] == "now":
+                return self.reply(200, "application/json", Cache.now())
+            if parts[2] == "journal":
+                body, end = journal(max(0, int(parse_qs(url.query).get("from", ["0"])[0])))
+                return self.reply(200, "text/plain; charset=utf-8", body, {"X-Next": str(end)})
+            if parts[2] in FILES:
+                name, kind = FILES[parts[2]]
+                with open(os.path.join(PAGE, name), "rb") as f:
+                    return self.reply(200, kind, f.read())
+            self.reply(404, "text/plain", b"not found\n")
+        except (OSError, ValueError, KeyError) as e:
+            self.reply(500, "text/plain", f"{e}\n".encode())
+
+    def reply(self, code, kind, body, more={}):
+        self.send_response(code)
+        headers = {"Content-Type": kind, "Content-Length": str(len(body)), "Cache-Control": "no-store",
+                   "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+                   "Cross-Origin-Resource-Policy": "same-origin",
+                   "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
+                   "style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"}
+        for key, value in {**headers, **more}.items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass  # the address holds the secret
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    link = f"http://127.0.0.1:{PORT}/{token()}/"
+    if sys.argv[1:] == ["link"]:
+        print(link)
+    elif sys.argv[1:]:
+        sys.exit("Use: batchli-relay, or: batchli-relay link")
+    else:
+        Handler.secret = token().encode()
+        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

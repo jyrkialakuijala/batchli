@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/batchli-core", "crates/batchli"]
+members = ["crates/batchli-core", "crates/batchli", "crates/batchli-view"]
 
 [workspace.package]
 version = "0.1.0"

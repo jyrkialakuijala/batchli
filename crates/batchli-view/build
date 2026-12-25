@@ -1,0 +1,7 @@
+#!/bin/bash
+# Compile the page's module. RUST_WASM is a Rust with the target wasm32-unknown-unknown, if the usual one lacks it.
+cd "$(dirname "$0")/../.." || exit
+[ -n "$RUST_WASM" ] && export RUSTC="$RUST_WASM/bin/rustc"
+CARGO_PROFILE_RELEASE_PANIC=abort CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=true \
+  nice -n 19 cargo build --offline -j 2 --release -p batchli-view --target wasm32-unknown-unknown || exit
+cp target/wasm32-unknown-unknown/release/batchli_view.wasm crates/batchli-view/page/view.wasm

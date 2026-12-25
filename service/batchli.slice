@@ -1,0 +1,8 @@
+# All jobs of Batchli. The service sets the memory cap of this group when it starts.
+[Unit]
+Description=Jobs of Batchli
+
+[Slice]
+# The desktop, and work started outside Batchli, have weight 100 and win when cores or the disk are scarce.
+CPUWeight=20
+IOWeight=20
