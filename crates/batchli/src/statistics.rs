@@ -123,6 +123,7 @@ impl Statistics {
             .with("pool_cpus", c.pool_cpus)
             .with("gpus", c.gpus)
             .with("reserve_memory", c.reserve_memory)
+            .with("least_free_memory", c.least_free_memory)
             .with("danger_memory", c.danger_memory)
             .with("first_memory", c.first_memory)
             .with("other_job_memory", c.other_job_memory)

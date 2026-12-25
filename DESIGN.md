@@ -505,16 +505,25 @@ The remaining 6e9 bytes are the budget of the contained group (5.4).
 first recorded day 60 % of the granted memory was never used. When an item does not fit for want of memory, it may start
 tentatively, outside the sum of the caps:
 
-- *When:* what all running jobs should need, together with the new one, stays below 75 % of the pool, and the reserve of the
-  computer stays free with a margin. A running job counts with the largest need seen of its program; after 60 s an unknown one
-  counts with twice its use; one with `--mem` counts in full, because it may need file cache, which is not measured.
+- *When:* `least_free_memory` (10 % of the computer) and a margin of 5 % of the pool stay free after all jobs have grown as
+  expected. The pool does not matter: together the jobs may use more. A running job is expected to grow to the largest need
+  seen of its program; after 60 s an unknown one to twice its use; one with `--mem` to its full amount, because it may need
+  file cache, which counts as available.
 - *Which:* items that may run twice, without a GPU, not `--exclusive`, and not predicted to take more than an hour.
   They hold threads like all others, and may not delay a large job that waits.
-- *The end:* above 85 % of the pool, or when the computer's reserve is touched, the youngest go first, with the cause
-  `needs_room`. Such an item never starts tentatively again, so it cannot be ended for ever. The caps of tentative jobs
-  hold back no others, and the kernel prefers them if it is faster than the service.
+- *The end:* when less than `least_free_memory` is available, the youngest go first, with the cause `needs_room`. Such an
+  item never starts tentatively again, so it cannot be ended for ever. The caps of tentative jobs hold back no others, and
+  the kernel prefers them if it is faster than the service.
+- *The guard:* eight threads can take 11 GiB in one second, so the rounds of the service are too slow. A thread of its own
+  reads the available memory, every 0.1 s when much is left and every 0.005 s near the limit, so that a program that takes
+  20 GiB/s cannot pass it unseen. It ends jobs through `cgroup.kill`, without systemd. In a test the first job was gone within 0.01 s
+  after the limit was passed, and memory fell 0.2 GiB below it. If this thread fails, nothing starts tentatively.
+- *Signals of the kernel:* a trigger on `/proc/pressure/memory` also wakes the guard when all tasks stall, which shows a
+  shortage that the available memory hides. It cannot replace the reading: for ordinary users the kernel looks only once
+  in 2 s. It also tells of stalls that did not happen, so the guard compares the kernel's count of the stalled time, and it
+  ends one job only if less than twice `least_free_memory` is available.
 - *What it brought:* 40 replays of the first recorded day, with submissions shifted by up to 60 s, had a mean wait for the
-  first start of 49 s instead of 102 s, and it was shorter in 37 of them. Work lost to kills grew from about 24900 s to 30000 s.
+  first start of 22 s instead of 102 s, and it was shorter in all of them. Work lost to kills was 27300 s instead of 24900 s.
 
 ### 6.5 Timing measurements
 

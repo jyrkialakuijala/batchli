@@ -19,6 +19,8 @@ pub fn read(text: &str, mut config: Config) -> Result<Config, String> {
     if config.pool_memory == 0 || config.pool_cpus == 0 {
         return Err("the pool is empty".into());
     }
+    config.least_free_memory = config.least_free_memory.min(config.reserve_memory);
+    config.danger_memory = config.danger_memory.min(config.least_free_memory / 2);
     config.first_memory = config.first_memory.min(config.pool_memory);
     config.other_job_memory = config.other_job_memory.min(config.pool_memory);
     Ok(config)
@@ -33,10 +35,8 @@ fn set(config: &mut Config, line: &str) -> Result<(), String> {
         "pool_cpus" => config.pool_cpus = whole()?,
         "gpus" => config.gpus = whole()?,
         "tentative" => config.tentative = whole()? != 0,
-        "reserve_memory" => {
-            config.reserve_memory = parse_bytes(value)?;
-            config.danger_memory = config.danger_memory.min(config.reserve_memory / 2);
-        }
+        "reserve_memory" => config.reserve_memory = parse_bytes(value)?,
+        "least_free_memory" => config.least_free_memory = parse_bytes(value)?,
         "reserve_disk" => {
             config.reserve_disk = parse_bytes(value)?;
             config.danger_disk = config.reserve_disk / 4;
@@ -107,5 +107,7 @@ mod tests {
     fn dependent_limits_stay_consistent() {
         let c = read("pool_memory=2G\nreserve_memory=1G", base()).unwrap();
         assert!(c.first_memory <= c.pool_memory && c.other_job_memory <= c.pool_memory && c.danger_memory < c.reserve_memory);
+        let c = read("least_free_memory=6G\nreserve_memory=25G", base()).unwrap();
+        assert_eq!((c.least_free_memory, c.danger_memory, c.reserve_memory), (6 << 30, 3 << 30, 25 << 30));
     }
 }

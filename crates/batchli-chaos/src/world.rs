@@ -346,7 +346,7 @@ impl World {
 
     /// The cap of all jobs of Batchli together. The kernel ends the job with the highest score.
     fn full_pool(&mut self) {
-        let pool = self.queue.config.pool_memory as f64;
+        let pool = self.queue.config.most_together(self.settings.computer.memory as u64) as f64;
         let queued = |j: &Job| matches!(j.kind, Kind::Queued { .. });
         while self.jobs.iter().filter(|j| queued(j)).map(|j| j.memory).sum::<f64>() > pool {
             let score = |j: &Job| j.memory / pool + if matches!(j.kind, Kind::Queued { tentative: true, .. }) { 1.0 } else { 0.5 };

@@ -1,6 +1,7 @@
 //! Everything that touches control groups is behind `Launcher`. The real one asks the user's systemd manager.
 
 use crate::computer::{cpu_seconds, needed_memory};
+use crate::guard::{Guard, Shot, Watched};
 use crate::job::Record;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,6 +47,11 @@ pub trait Launcher {
     /// Ask it to end, and kill it after `GRACE`.
     fn stop(&mut self, unit: &str) -> Result<(), String>;
     fn kill(&mut self, unit: &str) -> Result<(), String>;
+    /// End these tentative jobs, run, item, unit and whether it is ending, as soon as memory is short, the youngest first.
+    /// They need not have started yet. False if nobody can watch the memory.
+    fn watch(&mut self, jobs: &[((u64, u32), String, bool)]) -> bool;
+    /// The jobs that were ended for this since the last call.
+    fn shots(&mut self) -> Vec<Shot>;
     /// The outcomes are on disk; nothing about these units is needed any more.
     fn forget(&mut self, units: &[String]);
 }
@@ -56,6 +62,7 @@ pub struct Systemd {
     slice: String,
     /// The control group of the slice, once it is known. Those of the jobs are inside.
     group: Option<PathBuf>,
+    guard: Option<Guard>,
 }
 
 /// Do something with each element on several threads. The results are in the order of the elements.
@@ -95,10 +102,14 @@ fn property<'a>(text: &'a str, key: &str) -> &'a str {
 
 impl Systemd {
     pub fn new(program: PathBuf, slice: &str) -> Self {
-        Systemd { program, slice: slice.to_string(), group: None }
+        Systemd { program, slice: slice.to_string(), group: None, guard: None }
     }
 
-    /// Cap all jobs together, so that even a mistake in the service cannot use more than the pool.
+    pub fn guard(&mut self, guard: Guard) {
+        self.guard = Some(guard);
+    }
+
+    /// Cap all jobs together, so that even a mistake in the service cannot use up the computer.
     pub fn cap_all(&self, memory: u64) -> Result<(), String> {
         call("systemctl", &["--user", "start", &self.slice])?;
         let max = format!("MemoryMax={memory}");
@@ -181,6 +192,16 @@ impl Launcher for Systemd {
 
     fn kill(&mut self, unit: &str) -> Result<(), String> {
         call("systemctl", &["--user", "kill", "--signal=KILL", unit]).map(drop)
+    }
+
+    fn watch(&mut self, jobs: &[((u64, u32), String, bool)]) -> bool {
+        let of = |(key, unit, ending): &((u64, u32), String, bool)| Some(Watched { key: *key, group: self.group(unit)?, ending: *ending });
+        let watched: Vec<Watched> = jobs.iter().filter_map(of).collect();
+        watched.len() == jobs.len() && self.guard.as_ref().is_some_and(|g| g.watch(watched))
+    }
+
+    fn shots(&mut self) -> Vec<Shot> {
+        self.guard.as_ref().map(Guard::shots).unwrap_or_default()
     }
 
     fn forget(&mut self, units: &[String]) {

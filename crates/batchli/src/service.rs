@@ -7,6 +7,7 @@ use crate::clean::{self, Cleaner, Task};
 use crate::files::{at, attempt_folder, disk_size, item_folder, run_folder, tail, write_whole};
 use crate::job::Order;
 use crate::journal::Journal;
+use crate::guard::Shot;
 use crate::launcher::{End, Launch, Launcher, Observation};
 use crate::log::{Level, Log};
 use crate::programs;
@@ -69,6 +70,8 @@ pub struct Service<L: Launcher> {
     tools: Option<PathBuf>,
     /// Why this service is ending a job.
     ending: HashMap<Key, Cause>,
+    /// Ended by the guard of the memory, but not in the log yet.
+    shots: Vec<Shot>,
     told: HashSet<Key>,
     used: HashMap<Key, Use>,
     waiting: BTreeMap<u64, Reason>,
@@ -164,6 +167,7 @@ impl<L: Launcher> Service<L> {
             root: root.to_path_buf(),
             boot: boot.to_string(),
             tools,
+            shots: Vec::new(),
             ending: HashMap::new(),
             told: HashSet::new(),
             used: HashMap::new(),
@@ -246,6 +250,7 @@ impl<L: Launcher> Service<L> {
         self.end_held_runs(now);
         self.end_long_logs(now);
         self.relieve_disk(room, now);
+        self.count_shots(now);
         self.retreat(room, now);
         self.relieve_memory(room, now);
         secrets::clean(&self.root, |id| self.state.runs.get(&id).is_some_and(|r| !r.secrets.is_empty() && r.unfinished()));
@@ -267,6 +272,7 @@ impl<L: Launcher> Service<L> {
             events.push(Event::Started { run: s.run, item: s.item, attempt, time: now, cap: s.cap, boot: self.boot.clone(), tentative: s.tentative });
         }
         self.record(&events)?;
+        self.watch(now);
         let (mut launches, mut failed) = (Vec::new(), Vec::new());
         for s in &decision.start {
             self.cleaned.remove(&s.run);
@@ -284,6 +290,9 @@ impl<L: Launcher> Service<L> {
             let results = self.launcher.start(&launches);
             failed.extend(keys.into_iter().zip(results).filter_map(|(k, r)| r.err().map(|e| (k, e))));
         }
+        self.count_shots(now);
+        // What the guard ended during its start is not a failure to start: the next round finds its end.
+        failed.retain(|(key, _)| !self.ending.contains_key(key));
         failed.iter().try_for_each(|((run, item), e)| self.not_started(*run, *item, e, now))
     }
 
@@ -454,6 +463,42 @@ impl<L: Launcher> Service<L> {
         }
     }
 
+    /// Take over what the guard of the memory has ended.
+    fn count_shots(&mut self, now: f64) {
+        self.shots.extend(self.launcher.shots());
+        if !self.shots.is_empty() {
+            self.scheduler.pause_tentative(&self.config, now);
+        }
+        for s in std::mem::take(&mut self.shots) {
+            // It may have ended in the meantime. Otherwise this tells why it does.
+            if self.state.runs.get(&s.key.0).is_some_and(|r| r.attempt(s.key.1).is_some()) {
+                self.ending.insert(s.key, Cause::NeedsRoom);
+            }
+            let line = self
+                .about("end_tentative", s.key)
+                .with("used", s.used)
+                .with("memory_available", s.memory_available)
+                .with("limit", self.config.least_free_memory)
+                .with("rule", if s.stalled { "the youngest tentative job, because programs stall for want of memory" } else { "the youngest tentative job, because memory is short" });
+            self.note(s.key.0, Level::Info, &line, now);
+        }
+    }
+
+    /// Let the guard watch all tentative jobs, also those that start now. Without it there are no more of them.
+    fn watch(&mut self, now: f64) {
+        let mut jobs: Vec<(f64, Key, u32)> = Vec::new();
+        for r in self.state.active() {
+            jobs.extend(r.running().filter_map(|i| r.attempt(i).filter(|a| a.tentative).map(|a| (a.started, (r.id, i), a.number))));
+        }
+        jobs.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+        let leaves = |key: &Key| self.ending.contains_key(key) || self.unwritten.contains_key(key);
+        let jobs: Vec<(Key, String, bool)> = jobs.into_iter().map(|(_, k, n)| (k, self.unit(k.0, k.1, n), leaves(&k))).collect();
+        if !self.launcher.watch(&jobs) && self.config.tentative {
+            self.config.tentative = false;
+            self.log.trouble(Level::Error, "nobody watches the memory: no more tentative jobs until the service is restarted", now);
+        }
+    }
+
     /// End tentative jobs as soon as the others need the memory that was granted to them.
     fn retreat(&mut self, room: Room, now: f64) {
         let measured = self.measured(room);
@@ -569,7 +614,14 @@ impl<L: Launcher> Service<L> {
                         self.log.trouble(Level::Error, &e, now);
                         continue;
                     }
-                    Observation::Ended(end) => end,
+                    Observation::Ended(end) => {
+                        // The guard may have ended it after this round began.
+                        for s in self.launcher.shots() {
+                            self.ending.insert(s.key, Cause::NeedsRoom);
+                            self.shots.push(s);
+                        }
+                        end
+                    }
                 }
             };
             let used = self.used.get(&key).copied().unwrap_or_default();
@@ -1374,6 +1426,10 @@ mod tests {
         silent: bool,
         /// Jobs cannot be ended.
         deaf: bool,
+        watched: Vec<(Key, String, bool)>,
+        shots: Vec<Shot>,
+        /// Nobody watches the memory.
+        blind: bool,
     }
     #[derive(Clone, Default)]
     struct Fake(Rc<RefCell<World>>);
@@ -1411,6 +1467,14 @@ mod tests {
             }
             w.killed.push(unit.into());
             Ok(())
+        }
+        fn watch(&mut self, jobs: &[(Key, String, bool)]) -> bool {
+            let mut w = self.0.borrow_mut();
+            w.watched = jobs.to_vec();
+            !w.blind
+        }
+        fn shots(&mut self) -> Vec<Shot> {
+            std::mem::take(&mut self.0.borrow_mut().shots)
         }
         fn forget(&mut self, units: &[String]) {
             self.0.borrow_mut().forgotten.extend_from_slice(units);
@@ -2050,8 +2114,8 @@ mod tests {
         assert_eq!(b.fake.0.borrow().stopped.len(), 1, "told once");
     }
 
-    #[test]
-    fn a_tentative_job_goes_when_its_memory_is_needed_and_runs_again() {
+    /// Two large jobs that fill the pool, and a tentative one.
+    fn lent() -> (Bench, Vec<Launch>, Launch) {
         let mut b = Bench::new();
         // Both programs become known: 3 items each, of 1 and of 20 GiB.
         b.service.config.first_memory = 64 * G;
@@ -2075,23 +2139,63 @@ mod tests {
         let guaranteed = b.running();
         b.ask(run_with("small2", "agent:1", &["7"], Limits { cpus: 1, ..Limits::default() }).with("arg", "true"));
         b.tick();
-        let tentative: Vec<Launch> = b.running().into_iter().filter(|l| l.tentative).collect();
+        let mut tentative: Vec<Launch> = b.running().into_iter().filter(|l| l.tentative).collect();
         assert_eq!((guaranteed.len(), tentative.len()), (2, 1), "{:?}", b.running());
+        let tentative = tentative.remove(0);
+        let unit = tentative.unit.clone();
+        assert_eq!(b.fake.0.borrow().watched, [((4, 0), unit, false)], "watched before it starts");
+        (b, guaranteed, tentative)
+    }
+
+    #[test]
+    fn what_the_guard_ends_runs_again() {
+        let (mut b, _, tentative) = lent();
+        // It ends in the middle of a round, and systemd knows nothing about the reason.
+        b.fake.0.borrow_mut().shots.push(Shot { key: (4, 0), used: G, memory_available: 9 * G, stalled: false });
+        b.end(&tentative, End::default());
+        b.tick();
+        assert!(b.journal().contains("cause=needs_room"), "{}", b.journal());
+        assert_eq!(b.log().matches("end_tentative").count(), 1);
+        assert_eq!((b.killed(), b.running().len()), (0, 2), "it waits for a place of its own");
+        b.finish_all();
+        assert!(b.fake.0.borrow().started.iter().filter(|l| l.tentative).count() == 1);
+        // Late news about a job that has ended changes nothing.
+        b.fake.0.borrow_mut().shots.push(Shot { key: (4, 0), used: G, memory_available: 9 * G, stalled: true });
+        b.tick();
+        assert!(b.service.ending.is_empty() && b.log().contains("stall"));
+    }
+
+    #[test]
+    fn without_a_guard_nothing_is_tentative() {
+        let (mut b, _, _) = lent();
+        b.fake.0.borrow_mut().blind = true;
+        b.tick();
+        assert!(!b.service.config.tentative && b.log().contains("nobody watches"));
+        b.ask(run_with("small3", "agent:1", &["8"], Limits { cpus: 1, ..Limits::default() }).with("arg", "true"));
+        b.tick();
+        assert_eq!(b.running().len(), 3);
+    }
+
+    #[test]
+    fn a_tentative_job_goes_when_its_memory_is_needed_and_runs_again() {
+        let (mut b, guaranteed, tentative) = lent();
         let use_memory = |b: &Bench, l: &Launch, size: u64| {
             b.fake.0.borrow_mut().memory.insert(l.unit.clone(), size);
         };
-        use_memory(&b, &tentative[0], G);
+        use_memory(&b, &tentative, G);
         guaranteed.iter().for_each(|l| use_memory(&b, l, l.cap - G));
         (0..3).for_each(|_| b.tick());
-        assert_eq!(b.fake.0.borrow().killed, [tentative[0].unit.clone()], "once, and nothing else");
-        b.end(&tentative[0], End { memory_kill: true, ..End::default() });
+        assert_eq!(b.killed(), 0, "the pool is full, but the computer has room");
+        (0..3).for_each(|_| b.tick_with(Room { memory_available: 19 * G / 2, ..ROOM }).unwrap());
+        assert_eq!(b.fake.0.borrow().killed, [tentative.unit.clone()], "once, and nothing else");
+        b.end(&tentative, End { memory_kill: true, ..End::default() });
         b.tick();
         assert!(b.journal().contains("cause=needs_room") && b.log().contains("end_tentative"));
         guaranteed.iter().for_each(|l| b.exit(l, 0));
         b.tick();
         b.tick();
         let again = b.running();
-        assert!(again.len() == 1 && !again[0].tentative && again[0].cap == tentative[0].cap, "{again:?}");
+        assert!(again.len() == 1 && !again[0].tentative && again[0].cap == tentative.cap, "{again:?}");
         b.finish_all();
     }
 

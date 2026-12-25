@@ -6,6 +6,7 @@
 # pool_cpus=28           # processor threads of all jobs together
 # gpus=1                 # jobs that may use a GPU at the same time
 # reserve_memory=12G     # memory that must stay free when a job starts
+# least_free_memory=12G  # while this much is free, tentative jobs may use more than the pool; below it they end
 # reserve_disk=20G       # below this nothing starts; below a quarter of it, the largest writer is ended
 # log_limit=1G           # the most that one job may write to stdout and stderr
 # keep_failed_output=7d  # outputs of failed items are deleted this long after the end of their run
