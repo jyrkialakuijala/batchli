@@ -11,6 +11,8 @@ RestartSteps=5
 RestartMaxDelaySec=60
 # Jobs are units of their own, so ending the service never ends them.
 KillMode=process
+# The lowest value a user service can have without root: jobs have 500, so the kernel ends them first.
+OOMScoreAdjust=100
 MemoryMax=2G
 OOMPolicy=continue
 
