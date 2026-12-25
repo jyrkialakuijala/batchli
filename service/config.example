@@ -8,5 +8,7 @@
 # reserve_memory=12G     # memory that must stay free when a job starts
 # reserve_disk=20G       # below this nothing starts; below a quarter of it, the largest writer is ended
 # log_limit=1G           # the most that one job may write to stdout and stderr
+# keep_failed_output=7d  # outputs of failed items are deleted this long after the end of their run
+# keep_logs=30d          # stdout and stderr of items; outputs of finished items stay until: batchli delete NAME
 # first_memory=8G        # cap of a program that has never run
 # other_job_memory=40G   # the largest job of projects without a share of their own

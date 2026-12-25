@@ -3,9 +3,9 @@
 Batchli will run the computations of people and AI agents on one Linux workstation and a few helper computers, without
 letting them take the workstation down.
 
-> **Status: early code, not ready for use.** The first version of the service and its commands passes its unit tests, but
-> has not yet run real jobs. Helpers and the timeline do not exist yet. What can be used today is
-> [baseline/](baseline/README.md): protection with stock systemd settings and two small scripts.
+> **Status: early code, not ready for use.** The first version of the service and its commands passes its unit tests and
+> has run thousands of tiny jobs, but no real experiments yet. Helpers and the timeline do not exist yet. What can be
+> used today is [baseline/](baseline/README.md): protection with stock systemd settings and two small scripts.
 
 The name means a small batch processing system: *-li* is a Swiss German diminutive.
 

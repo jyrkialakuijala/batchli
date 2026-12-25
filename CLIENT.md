@@ -21,6 +21,7 @@ batchli results NAME                                    # results so far, compar
 | Fix a bug, keep finished items | `update NAME --program ./prog`, then `retry NAME --failed` if some failed |
 | Compare a new version on the same items | `rerun NAME --program ./prog2` |
 | Start after another | `run --after NAME ...` |
+| Free disk space | `delete NAME --old`: the files of all but the newest version. `delete NAME`: of all. Results stay |
 | Limit | `--timeout 10m` for each item, `-j 4` |
 | Need | `--gpus 1`, `--cpus 8`, `--send FILE` (a file the program reads), `--exclusive` (to measure speed) |
 
@@ -43,6 +44,8 @@ What you cannot guess:
 - **Items run in random order**, so early results are a fair sample. Stop early when the answer is clear.
 - **Only the usual variables are passed on**, such as `PATH`. For others: `--env NAME`, or `--env NAME=VALUE`. Their
   values are deleted when the work ends, so `retry` and `rerun` need `--env NAME` again. Keep keys out of the command.
+- **Old files go.** Output of failed items is deleted after 7 days, stdout and stderr after 30 days, or sooner when the
+  disk is nearly full. Output of finished items stays until you `delete` it.
 - **Print little.** An item that writes more than 1 GiB to stdout and stderr is ended.
 - **Programs must not call** `batchli run` or `wait`.
 - **If a human stopped or killed it**, do not submit it again. Ask.

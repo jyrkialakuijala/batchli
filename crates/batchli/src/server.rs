@@ -6,6 +6,7 @@ use crate::launcher::Systemd;
 use crate::log::{tell, Level};
 use crate::service::{error, Answer, Room, Service, Waiter};
 use crate::settings;
+use crate::wake;
 use batchli_core::message::Message;
 use batchli_core::schedule::Config;
 use std::fs::{self, File};
@@ -66,7 +67,13 @@ struct Request {
     reply: Sender<Message>,
 }
 
-fn serve(stream: UnixStream, requests: Sender<Request>) {
+/// Why the main loop wakes up before its time.
+enum Wake {
+    Request(Request),
+    JobEnded,
+}
+
+fn serve(stream: UnixStream, requests: Sender<Wake>) {
     // A client that is silent or does not read must not hold a thread for ever.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -74,7 +81,7 @@ fn serve(stream: UnixStream, requests: Sender<Request>) {
         Err(e) => error("bad_request", e, "The client and the service may have different versions"),
         Ok(message) => {
             let (reply, answer) = channel();
-            if requests.send(Request { message, reply }).is_err() {
+            if requests.send(Wake::Request(Request { message, reply })).is_err() {
                 return;
             }
             loop {
@@ -155,7 +162,15 @@ fn run() -> Result<(), String> {
     let _ = fs::remove_file(&socket);
     let listener = at(&socket, UnixListener::bind(&socket))?;
     at(&socket, fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)))?;
-    let (sender, requests) = channel::<Request>();
+    let (sender, requests) = channel::<Wake>();
+    match wake::open(&root) {
+        Ok(socket) => {
+            let sender = sender.clone();
+            std::thread::spawn(move || while socket.recv(&mut [0; 8]).is_ok() && sender.send(Wake::JobEnded).is_ok() {});
+        }
+        // Then the ends of jobs are noticed in the next round.
+        Err(e) => tell(Level::Warning, &e),
+    }
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let sender = sender.clone();
@@ -170,11 +185,12 @@ fn run() -> Result<(), String> {
         // Jobs are measured often enough to see a short peak; an idle service sleeps longer.
         let pause = if service.busy() && trouble.is_empty() { 0.25 } else { 1.0 };
         let first = match requests.recv_timeout(Duration::from_secs_f64(pause)) {
-            Ok(request) => Some(request),
+            Ok(wake) => Some(wake),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Err("the socket has closed".into()),
         };
-        for request in first.into_iter().chain(requests.try_iter()) {
+        for wake in first.into_iter().chain(requests.try_iter()) {
+            let Wake::Request(request) = wake else { continue };
             match service.handle(&request.message, computer::now()) {
                 Answer::Now(m) => drop(request.reply.send(m)),
                 Answer::Later(w) => waiters.push((w, request.reply)),
@@ -240,10 +256,10 @@ mod tests {
     #[test]
     fn a_request_gets_its_answer() {
         let (client, server) = UnixStream::pair().unwrap();
-        let (sender, requests) = channel::<Request>();
+        let (sender, requests) = channel::<Wake>();
         let worker = std::thread::spawn(move || serve(server, sender));
         (&client).write_all(Message::new("status").encode().as_bytes()).unwrap();
-        let request = requests.recv().unwrap();
+        let Wake::Request(request) = requests.recv().unwrap() else { panic!("no request") };
         assert_eq!(request.message.verb, "status");
         request.reply.send(Message::new("fine")).unwrap();
         assert_eq!(receive(&client).unwrap().verb, "fine");
@@ -253,7 +269,7 @@ mod tests {
     #[test]
     fn nonsense_gets_an_error_not_silence() {
         let (client, server) = UnixStream::pair().unwrap();
-        let (sender, _requests) = channel::<Request>();
+        let (sender, _requests) = channel::<Wake>();
         let worker = std::thread::spawn(move || serve(server, sender));
         (&client).write_all(b"run\nnonsense\n\n").unwrap();
         assert_eq!(receive(&client).unwrap().get("error"), Some("bad_request"));

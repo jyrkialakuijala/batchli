@@ -1,7 +1,7 @@
 //! The settings file: `key=value` lines. A missing file means values that suit the computer.
 
 use batchli_core::schedule::Config;
-use batchli_core::units::parse_bytes;
+use batchli_core::units::{parse_bytes, parse_seconds};
 
 /// Apply a settings file to the default values.
 pub fn read(text: &str, mut config: Config) -> Result<Config, String> {
@@ -41,6 +41,8 @@ fn set(config: &mut Config, line: &str) -> Result<(), String> {
             config.danger_disk = config.reserve_disk / 4;
         }
         "log_limit" => config.log_limit = parse_bytes(value)?.max(1 << 20),
+        "keep_failed_output" => config.keep_failed_output = parse_seconds(value)?,
+        "keep_logs" => config.keep_logs = parse_seconds(value)?,
         "first_memory" => config.first_memory = parse_bytes(value)?,
         "other_job_memory" => config.other_job_memory = parse_bytes(value)?,
         "share" => {
@@ -73,10 +75,11 @@ mod tests {
 
     #[test]
     fn settings_are_read() {
-        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\nreserve_disk=1G\nlog_limit=2M";
+        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\nreserve_disk=1G\nlog_limit=2M\nkeep_logs=2d\nkeep_failed_output=90";
         let c = read(text, base()).unwrap();
         assert_eq!((c.pool_memory, c.pool_cpus, c.gpus, c.reserve_disk), (50 << 30, 20, 0, 1 << 30));
         assert_eq!((c.danger_disk, c.log_limit), (1 << 28, 2 << 20));
+        assert_eq!((c.keep_logs, c.keep_failed_output), (172_800.0, 90.0));
         assert_eq!(c.shares, [("/a/b".to_string(), 80.0), ("/c d".to_string(), 5.5)]);
     }
 

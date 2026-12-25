@@ -1,5 +1,6 @@
 //! The parts of Batchli that touch the computer. All decisions are made in `batchli-core`.
 
+pub mod clean;
 pub mod client;
 pub mod computer;
 pub mod files;
@@ -12,3 +13,4 @@ pub mod secrets;
 pub mod server;
 pub mod service;
 pub mod settings;
+pub mod wake;

@@ -3,13 +3,15 @@
 //! Order matters. A start is recorded before it happens, so nothing runs that the journal does not know. An end is
 //! recorded after the output has its final name, so a finished item always has its files.
 
-use crate::files::{at, attempt_folder, item_folder, run_folder, tail, write_whole};
+use crate::clean::{self, Cleaner, Task};
+use crate::files::{at, attempt_folder, disk_size, item_folder, run_folder, tail, write_whole};
 use crate::job::Order;
 use crate::journal::Journal;
 use crate::launcher::{End, Launch, Launcher, Observation};
 use crate::log::{Level, Log};
 use crate::programs;
 use crate::secrets;
+use crate::wake;
 use batchli_core::digest;
 use batchli_core::event::{read_limits, read_template, Ended, Event, Submission, COLUMN};
 use batchli_core::hash::{hash64, item_seed};
@@ -76,6 +78,16 @@ pub struct Service<L: Launcher> {
     /// How often in a row a job could not be told to end.
     deaf: HashMap<Key, u32>,
     disk_checked: f64,
+    cleaner: Cleaner,
+    /// When to look for old files next.
+    clean_at: Option<f64>,
+    /// How much is given up for disk space: 0 nothing, 1 outputs of failed attempts, 2 also logs.
+    shortage: u32,
+    /// Runs that were looked through, and how many of the two times to keep files had passed then. Nothing is added to a
+    /// run that has ended, unless it starts again.
+    cleaned: HashMap<u64, usize>,
+    /// Something is in the trash.
+    trash: bool,
 }
 
 /// Lines about one run or item in the answer to `logs`. Agents pay for every word they read.
@@ -84,24 +96,18 @@ const HISTORY: usize = 10;
 const FAILURES: usize = 500;
 /// Seconds between looks for the largest writer: it reads whole folders.
 const DISK_PAUSE: f64 = 5.0;
+/// Seconds between looks for old files, normally and while the disk is so full that nothing starts.
+const CLEAN_PAUSE: f64 = 3600.0;
+const CLEAN_PAUSE_SHORT: f64 = 60.0;
+/// While the disk is that full, failed outputs and logs are kept only this long: enough to look at a fresh failure.
+const KEEP_OUTPUT_SHORT: f64 = 3600.0;
+const KEEP_LOGS_SHORT: f64 = 86400.0;
 /// Rounds after which a job that cannot be ended is reported.
 const DEAF: u32 = 20;
 
 /// The bytes that a job has written as text. A file that does not exist is empty.
 fn log_size(folder: &Path) -> u64 {
     ["stdout", "stderr", "reports"].iter().filter_map(|n| fs::metadata(folder.join(n)).ok()).map(|m| m.len()).sum()
-}
-
-/// The disk space of everything in a folder, without following links.
-fn disk_size(folder: &Path) -> u64 {
-    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    entries
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => disk_size(&e.path()),
-            Ok(m) => std::os::unix::fs::MetadataExt::blocks(&m) * 512,
-            Err(_) => 0,
-        })
-        .sum()
 }
 
 /// The last line that a program wrote, which mostly names its error. Reports do not count.
@@ -160,6 +166,12 @@ impl<L: Launcher> Service<L> {
             holds: Vec::new(),
             deaf: HashMap::new(),
             disk_checked: f64::NEG_INFINITY,
+            cleaner: Cleaner::default(),
+            clean_at: None,
+            shortage: 0,
+            cleaned: HashMap::new(),
+            // Perhaps an earlier service could not finish.
+            trash: clean::trash(root).exists(),
         })
     }
 
@@ -231,6 +243,7 @@ impl<L: Launcher> Service<L> {
                 self.log.trouble(Level::Warning, &e, now);
             }
         }
+        self.clean(room, now);
         written?;
 
         let measured = self.measured(room);
@@ -242,15 +255,141 @@ impl<L: Launcher> Service<L> {
             events.push(Event::Started { run: s.run, item: s.item, attempt, time: now, cap: s.cap, boot: self.boot.clone() });
         }
         self.record(&events)?;
+        let (mut launches, mut failed) = (Vec::new(), Vec::new());
         for s in &decision.start {
+            self.cleaned.remove(&s.run);
             let line = self.about("start", (s.run, s.item)).with("cap", s.cap);
             let line = line.with("memory_available", room.memory_available).with("disk_free", room.disk_free);
             self.note(s.run, Level::Info, &line, now);
-            if let Err(e) = self.launch(s.run, s.item, s.cap) {
-                self.not_started(s.run, s.item, &e, now)?;
+            match self.prepare(s.run, s.item, s.cap) {
+                Ok(launch) => launches.push(((s.run, s.item), launch)),
+                Err(e) => failed.push(((s.run, s.item), e)),
             }
         }
-        Ok(())
+        if !launches.is_empty() {
+            let (keys, launches): (Vec<Key>, Vec<Launch>) = launches.into_iter().unzip();
+            let results = self.launcher.start(&launches);
+            failed.extend(keys.into_iter().zip(results).filter_map(|(k, r)| r.err().map(|e| (k, e))));
+        }
+        failed.iter().try_for_each(|((run, item), e)| self.not_started(*run, *item, e, now))
+    }
+
+    /// Delete old files (DESIGN.md, 2.6), but never the output of a finished item.
+    fn clean(&mut self, room: Room, now: f64) {
+        for d in self.cleaner.finished() {
+            let line = Message::new("deleted_old_files").with("run", d.run);
+            let mut line = line.with("failed_outputs", d.failed_outputs).with("logs", d.logs).with("size", d.size);
+            line.push("rule", if self.shortage > 0 { "the disk is short of space" } else { "old" });
+            self.note(d.run, Level::Info, &line, now);
+        }
+        if self.cleaner.busy() {
+            return;
+        }
+        let short = room.disk_free < self.config.reserve_disk;
+        // Not at once after the start: then there is more important work.
+        let at = *self.clean_at.get_or_insert(now + CLEAN_PAUSE_SHORT);
+        if now < at && !(short && at - now > CLEAN_PAUSE_SHORT) {
+            if self.trash {
+                self.trash = !self.cleaner.start(&self.root, Vec::new());
+            }
+            return;
+        }
+        self.shortage = if short { (self.shortage + 1).min(2) } else { 0 };
+        self.clean_at = Some(now + if short { CLEAN_PAUSE_SHORT } else { CLEAN_PAUSE });
+        self.clean_programs(now);
+        let tasks = self.old_runs(now);
+        let ids: Vec<(u64, usize)> = tasks.iter().map(|(t, passed)| (t.run, *passed)).collect();
+        self.trash = !self.cleaner.start(&self.root, tasks.into_iter().map(|(t, _)| t).collect());
+        if self.cleaner.busy() {
+            self.cleaned.extend(ids);
+        }
+    }
+
+    /// Runs with files to delete, and how many of the two times have passed.
+    fn old_runs(&self, now: f64) -> Vec<(Task, usize)> {
+        let (mut output, mut logs) = (self.config.keep_failed_output, self.config.keep_logs);
+        if self.shortage >= 1 {
+            output = output.min(KEEP_OUTPUT_SHORT);
+        }
+        if self.shortage >= 2 {
+            logs = logs.min(KEEP_LOGS_SHORT);
+        }
+        let mut tasks = Vec::new();
+        for run in self.state.runs.values().filter(|r| r.ended()) {
+            let before = self.cleaned.get(&run.id).copied().unwrap_or(0);
+            if before == 2 {
+                continue;
+            }
+            let age = now - run.latest();
+            let passed = usize::from(age > output) + usize::from(age > logs);
+            if passed > before {
+                let folder = run_folder(&self.root, run);
+                tasks.push((Task { run: run.id, folder, outputs_before: now - output, logs_before: now - logs }, passed));
+            }
+        }
+        tasks
+    }
+
+    /// A version is needed while something may still run with it. Failed items can be repeated as long as their output is
+    /// kept; after that `retry` copies the program again if it is still the same.
+    fn clean_programs(&mut self, now: f64) {
+        let keep = if self.shortage > 0 { KEEP_OUTPUT_SHORT } else { self.config.keep_failed_output };
+        let mut needed: HashSet<&str> = HashSet::new();
+        for run in self.state.runs.values() {
+            if run.unfinished() || ((run.failed > 0 || run.hold.is_some()) && now - run.latest() <= keep) {
+                needed.extend(run.hash.as_deref());
+                // An update does not change what already runs.
+                needed.extend(run.running().filter_map(|i| run.attempt(i)?.hash.as_deref()));
+            }
+        }
+        for hash in clean::programs(&self.root, |h| needed.contains(h)) {
+            self.log.add(Level::Info, &Message::new("deleted_program_copy").with("program_hash", hash), now);
+        }
+    }
+
+    /// Before work of an ended run starts again: its program must still be there.
+    fn restore_program(&self, run: &Run) -> Result<(), Message> {
+        let (Some(stored), Some(program)) = (&run.stored, run.template.program()) else { return Ok(()) };
+        if Path::new(stored).exists() {
+            return Ok(());
+        }
+        let again = self.copy(program, &run.directory, &run.environment).ok();
+        if again.is_some_and(|p| p.stored.as_ref() == Some(stored)) {
+            return Ok(());
+        }
+        let problem = format!("the copy of the program was deleted some time after {} ended, and {program} has changed", run.name);
+        Err(error("program_deleted", problem, format!("First choose the program: batchli update {} --program {program}", run.name)))
+    }
+
+    /// Delete the files of an experiment. What it found stays: the results are in the journal.
+    fn delete(&mut self, project: &str, name: &str, by: &str, m: &Message) -> Result<Message, Message> {
+        let mut ids = self.state.generations(project, name).to_vec();
+        let old = m.get("old") == Some("1");
+        if old {
+            ids.pop();
+        }
+        for id in &ids {
+            let run = &self.state.runs[id];
+            self.is_theirs(run, by, m)?;
+            if !run.ended() {
+                let problem = format!("version {} of {name} is still {}", run.generation, run.state_name());
+                let other = if old || ids.len() < 2 { String::new() } else { format!(", or keep the newest: batchli delete {name} --old") };
+                return Err(error("not_ended", problem, format!("First: batchli wait {name}{other}")));
+            }
+            if let Some(user) = self.state.active().find(|r| r.after.contains(id)) {
+                let problem = format!("{} was submitted with --after {name} and may read its output", user.name);
+                return Err(error("needed", problem, format!("First: batchli wait {}", user.name)));
+            }
+        }
+        let mut deleted = 0;
+        for id in &ids {
+            let folder = run_folder(&self.root, &self.state.runs[id]);
+            let found = clean::delete_run(&self.root, &folder).map_err(internal)?;
+            deleted += u32::from(found);
+            self.trash |= found;
+        }
+        let m = Message::new("deleted").with("name", name).with("versions_deleted", deleted);
+        Ok(m.with("kept", "results and log").with("next", format!("batchli results {name}")))
     }
 
     fn measured(&self, room: Room) -> Measured {
@@ -380,14 +519,21 @@ impl<L: Launcher> Service<L> {
         }
         let events: Vec<Event> = self.unwritten.values().map(|(e, _, _)| e.clone()).collect();
         self.record(&events)?;
-        for (key, (event, unit, folder)) in std::mem::take(&mut self.unwritten) {
-            self.launcher.forget(&unit);
+        let recorded = std::mem::take(&mut self.unwritten);
+        if !recorded.is_empty() {
+            self.launcher.forget(&recorded.values().map(|(_, unit, _)| unit.clone()).collect::<Vec<_>>());
+        }
+        for (key, (event, _, folder)) in recorded {
             self.ending.remove(&key);
             self.told.remove(&key);
             self.deaf.remove(&key);
             self.used.remove(&key);
-            let _ = fs::remove_dir_all(folder.join("tmp"));
+            self.trash |= clean::discard(&self.root, &folder.join("tmp"));
             if let Event::Ended(e) = event {
+                if e.cause == Cause::Ok {
+                    // Checkpoints are of no use to a finished item.
+                    self.trash |= clean::discard(&self.root, &folder.with_file_name("state"));
+                }
                 if e.cause == Cause::DiskShort {
                     // The unfinished output of a failed attempt is what the space was needed from.
                     let _ = fs::remove_dir_all(folder.join("output.partial"));
@@ -513,7 +659,8 @@ impl<L: Launcher> Service<L> {
         Ok(())
     }
 
-    fn launch(&mut self, run: u64, item: u32, cap: u64) -> Result<(), String> {
+    /// Write the files that a job needs.
+    fn prepare(&self, run: u64, item: u32, cap: u64) -> Result<Launch, String> {
         let run = &self.state.runs[&run];
         let attempt = run.attempt(item).ok_or("not started")?.number;
         let folder = attempt_folder(&self.root, run, item, attempt);
@@ -546,10 +693,10 @@ impl<L: Launcher> Service<L> {
             set("PATH", format!("{old}:{}", tools.display()));
         }
         let secrets = (!run.secrets.is_empty()).then(|| secrets::path(&self.root, run.id));
-        let order = Order { directory: run.directory.clone().into(), command, environment, secrets };
+        let wake = Some(wake::path(&self.root));
+        let order = Order { directory: run.directory.clone().into(), command, environment, secrets, wake };
         write_whole(&folder.join("order"), order.encode().as_bytes(), false)?;
-        let launch = Launch { unit: self.unit(run.id, item, attempt), folder, cap, timeout: run.limits.timeout };
-        self.launcher.start(&launch)
+        Ok(Launch { unit: self.unit(run.id, item, attempt), folder, cap, timeout: run.limits.timeout })
     }
 
     fn not_started(&mut self, run: u64, item: u32, problem: &str, now: f64) -> Result<(), String> {
@@ -580,7 +727,7 @@ impl<L: Launcher> Service<L> {
 
     pub fn handle(&mut self, m: &Message, now: f64) -> Answer {
         let answer = self.answer(m, now);
-        if ["run", "rerun", "update", "retry", "stop", "resume", "kill"].contains(&m.verb.as_str()) {
+        if ["run", "rerun", "update", "retry", "stop", "resume", "kill", "delete"].contains(&m.verb.as_str()) {
             self.note_request(m, &answer, now);
         }
         answer.unwrap_or_else(Answer::Now)
@@ -626,6 +773,9 @@ impl<L: Launcher> Service<L> {
         }
         let name = m.need("name").map_err(bad)?.to_string();
         let run = self.find(&project, &name)?.id;
+        if m.verb == "delete" {
+            return self.delete(&project, &name, &by, m).map(Answer::Now);
+        }
         match m.verb.as_str() {
             "results" => Ok(Answer::Now(self.results(run, now))),
             "wait" => {
@@ -637,7 +787,14 @@ impl<L: Launcher> Service<L> {
             "stop" | "kill" => {
                 self.may_change(run, &by, m)?;
                 let kill = m.verb == "kill";
-                if !self.state.runs[&run].ended() {
+                let r = &self.state.runs[&run];
+                // Stopped work could still go on, so to kill it is a change.
+                let stopped = kill && r.ended() && r.unfinished();
+                if stopped {
+                    self.not_ended_by_human(run, &by)?;
+                    self.is_theirs(r, &by, m)?;
+                }
+                if stopped || !r.ended() {
                     let reason = m.get("reason").unwrap_or("").to_string();
                     self.hold(run, kill, by, reason, now)?;
                 }
@@ -660,6 +817,7 @@ impl<L: Launcher> Service<L> {
                     if !self.state.runs[&run].ended() {
                         return Err(error("stopping", format!("{name} is still stopping"), format!("Try again after: batchli wait {name}")));
                     }
+                    self.restore_program(&self.state.runs[&run])?;
                     self.record(&[Event::Resumed { run, by, time: now }]).map_err(internal)?;
                 }
                 Ok(Answer::Now(self.results(run, now)))
@@ -671,6 +829,7 @@ impl<L: Launcher> Service<L> {
                 if r.failed > 0 {
                     let hint = format!("batchli retry {name} --failed");
                     let values = self.secrets_of(r, m, &hint)?;
+                    self.restore_program(r)?;
                     secrets::write(&self.root, run, &values).map_err(internal)?;
                     self.record(&[Event::Retried { run, by, time: now }]).map_err(internal)?;
                 }
@@ -763,6 +922,15 @@ impl<L: Launcher> Service<L> {
         // No mention of --force: a refusal that protects somebody else's work must not teach how to get around it.
         let hint = "Use another --name for your own work, or ask the human";
         Err(error("not_yours", format!("{} belongs to {}", run.name, run.submitter), hint))
+    }
+
+    /// For what cannot be undone: the work of others is protected also after it has ended.
+    fn is_theirs(&self, run: &Run, by: &str, m: &Message) -> Result<(), Message> {
+        if by == "human" || run.submitter == by || m.get("force") == Some("1") {
+            return Ok(());
+        }
+        let problem = format!("version {} of {} belongs to {}", run.generation, run.name, run.submitter);
+        Err(error("not_yours", problem, "Ask the human"))
     }
 
     fn may_change(&self, run: u64, by: &str, m: &Message) -> Result<(), Message> {
@@ -967,7 +1135,13 @@ impl<L: Launcher> Service<L> {
         }
         let folder = attempt_folder(&self.root, run, index, entry.attempts);
         let output = folder.join(if folder.join("output").exists() { "output" } else { "output.partial" });
-        let mut m = Message::new("logs").with("folder", folder.display()).with("output", output.display());
+        let mut m = Message::new("logs").with("folder", folder.display());
+        if output.exists() {
+            m.push("output", output.display());
+        }
+        if !folder.join("order").exists() {
+            m.push("notice", "the files of this attempt were deleted, because they were old or on request");
+        }
         m.push("attempt", entry.attempts);
         if let (Some(last), None) = (&entry.last, run.attempt(index)) {
             m.push("cause", last.cause);
@@ -976,9 +1150,8 @@ impl<L: Launcher> Service<L> {
                 m.push("peak_memory", last.peak);
             }
         }
-        for attempt in (1..entry.attempts).rev().take(3) {
-            m.push("earlier_attempt", attempt_folder(&self.root, run, index, attempt).display());
-        }
+        let earlier = (1..entry.attempts).rev().take(3).map(|a| attempt_folder(&self.root, run, index, a));
+        earlier.filter(|f| f.exists()).for_each(|f| m.push("earlier_attempt", f.display()));
         self.push_history(&mut m, id, Some(&short(&entry.item.text())));
         Ok(m)
     }
@@ -1093,13 +1266,13 @@ mod tests {
     struct Fake(Rc<RefCell<World>>);
 
     impl Launcher for Fake {
-        fn start(&mut self, launch: &Launch) -> Result<(), String> {
+        fn start(&mut self, launches: &[Launch]) -> Vec<Result<(), String>> {
             let mut w = self.0.borrow_mut();
             if w.refuse {
-                return Err("no room".into());
+                return launches.iter().map(|_| Err("no room".into())).collect();
             }
-            w.started.push(launch.clone());
-            Ok(())
+            w.started.extend_from_slice(launches);
+            launches.iter().map(|_| Ok(())).collect()
         }
         fn observe(&mut self, unit: &str, _: &Path) -> Observation {
             let w = self.0.borrow();
@@ -1126,8 +1299,8 @@ mod tests {
             w.killed.push(unit.into());
             Ok(())
         }
-        fn forget(&mut self, unit: &str) {
-            self.0.borrow_mut().forgotten.push(unit.into());
+        fn forget(&mut self, units: &[String]) {
+            self.0.borrow_mut().forgotten.extend_from_slice(units);
         }
     }
 
@@ -1610,7 +1783,7 @@ mod tests {
         b.exit(&l, 0);
         b.tick();
         assert!(!Path::new(&get("TMPDIR")).exists(), "scratch files are removed");
-        assert!(Path::new(&get("BATCHLI_STATE")).exists());
+        assert!(!Path::new(&get("BATCHLI_STATE")).exists(), "checkpoints too, now that the item is finished");
     }
 
     #[test]
@@ -1963,6 +2136,251 @@ mod tests {
         assert!(b.ask(Message::new("status")).get("run").unwrap().contains("waiting_for=disk_space"));
         b.finish_all();
         has(&b.verb("results", "x", "agent:1"), "state", "done");
+    }
+
+    impl Bench {
+        /// Let the cleaning thread finish, without a new round of cleaning.
+        fn cleaned(&mut self) {
+            for _ in 0..2000 {
+                self.service.tick(ROOM, self.now).unwrap();
+                if !self.service.cleaner.busy() && !self.service.trash {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("the cleaning does not end");
+        }
+        fn pass(&mut self, seconds: f64, room: Room) {
+            self.now += seconds;
+            self.service.tick(room, self.now).unwrap();
+            self.cleaned();
+        }
+        fn attempt(&self, run: u64, item: u32, attempt: u32) -> PathBuf {
+            attempt_folder(&self.service.root, &self.service.state.runs[&run], item, attempt)
+        }
+        /// A run with one finished and one failed item, both with output. Times are real, because those of files count.
+        fn with_a_failure() -> Bench {
+            let mut b = Bench::new();
+            b.now = crate::computer::now();
+            b.ask(run("x", &["a", "b"]));
+            b.tick();
+            for (launch, code) in b.running().iter().zip([0, 1]) {
+                fs::write(launch.folder.join("output.partial/f"), "x").unwrap();
+                fs::write(launch.folder.join("stdout"), "x").unwrap();
+                b.exit(launch, code);
+            }
+            b.cleaned();
+            b
+        }
+        /// The attempts of the finished and of the failed item.
+        fn good_and_bad(&self) -> (PathBuf, PathBuf) {
+            let both = [self.attempt(1, 0, 1), self.attempt(1, 1, 1)];
+            let good = both.iter().position(|f| f.join("output").exists()).unwrap();
+            (both[good].clone(), both[1 - good].clone())
+        }
+        /// Submit and finish a compiled program from a file `g`.
+        fn compiled(&self, bytes: &str) -> Message {
+            let path = self.folder.0.join("g");
+            fs::write(&path, format!("\x7fELF {bytes}")).unwrap();
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let mut m = run("x", &["a"]);
+            m.fields.retain(|(k, _)| k != "arg" && k != "shell" && k != "directory");
+            m.with("directory", self.folder.0.display()).with("arg", "./g").with("arg", "{}")
+        }
+        fn copies(&self) -> usize {
+            fs::read_dir(self.service.root.join("programs")).map_or(0, |d| d.count())
+        }
+    }
+    const DAY: f64 = 86400.0;
+
+    #[test]
+    fn old_files_are_deleted_in_their_order_and_finished_outputs_are_kept() {
+        let mut b = Bench::with_a_failure();
+        let (good, bad) = b.good_and_bad();
+        b.pass(6.0 * DAY, ROOM);
+        assert!(bad.join("output.partial/f").exists());
+        b.pass(2.0 * DAY, ROOM);
+        assert!(!bad.join("output.partial").exists() && bad.join("stdout").exists());
+        assert!(b.run_log(1).contains("deleted_old_files\trun=1\tfailed_outputs=1\tlogs=0"), "{}", b.run_log(1));
+        b.pass(30.0 * DAY, ROOM);
+        assert!(!bad.exists() && !good.join("stdout").exists());
+        assert!(good.join("output/f").exists());
+        // An agent that looks is told why there is nothing.
+        let item = b.service.state.runs[&1].entries.iter().find(|e| e.attempts > 0 && e.status != batchli_core::state::Status::Done);
+        let item = item.unwrap().item.text();
+        let m = b.ask(request("logs", "agent:1").with("name", "x").with("item", item));
+        assert!(m.get("notice").unwrap().contains("deleted") && m.get("output").is_none());
+        assert!(m.all("history").any(|h| h.contains("deleted_old_files") && h.contains("rule=old")), "{m:?}");
+        has(&b.verb("results", "x", "agent:1"), "done", "1");
+    }
+
+    #[test]
+    fn a_short_disk_gives_up_more_but_not_what_is_fresh() {
+        let mut b = Bench::with_a_failure();
+        let (good, bad) = b.good_and_bad();
+        b.pass(1800.0, NO_DISK);
+        b.pass(100.0, NO_DISK);
+        assert!(bad.join("output.partial/f").exists(), "somebody may be looking at it");
+        b.pass(7200.0, NO_DISK);
+        assert!(!bad.join("output.partial").exists() && bad.join("stdout").exists());
+        b.pass(2.0 * DAY, NO_DISK);
+        b.pass(100.0, NO_DISK);
+        assert!(!bad.exists() && good.join("output/f").exists());
+        assert!(b.run_log(1).contains("rule=the disk is short of space"));
+    }
+
+    #[test]
+    fn a_run_that_starts_again_is_cleaned_again() {
+        let mut b = Bench::with_a_failure();
+        b.pass(8.0 * DAY, ROOM);
+        b.pass(3700.0, ROOM);
+        assert_eq!(b.run_log(1).matches("deleted_old_files").count(), 1, "not again and again");
+        b.verb("retry", "x", "agent:1");
+        assert!(b.service.cleaned.contains_key(&1));
+        b.tick();
+        assert!(!b.service.cleaned.contains_key(&1));
+        let launch = b.running()[0].clone();
+        assert!(launch.folder.ends_with("a2"));
+        // Hours of work, and cleaning meanwhile: nothing of a run that has jobs is touched.
+        b.pass(40.0 * DAY, ROOM);
+        assert!(launch.folder.join("output.partial").exists() && launch.folder.join("order").exists());
+    }
+
+    #[test]
+    fn checkpoints_go_when_the_item_is_finished() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        b.tick();
+        let jobs = b.running();
+        let states: Vec<PathBuf> = jobs.iter().map(|l| l.folder.with_file_name("state")).collect();
+        states.iter().for_each(|s| fs::write(s.join("checkpoint"), "x").unwrap());
+        b.exit(&jobs[0], 0);
+        b.exit(&jobs[1], 1);
+        b.cleaned();
+        assert!(!states[0].exists() && states[1].join("checkpoint").exists());
+        assert!(!b.service.root.join("trash").exists());
+    }
+
+    #[test]
+    fn copies_of_programs_are_kept_while_they_are_needed() {
+        let mut b = Bench::new();
+        b.now = crate::computer::now();
+        b.ask(b.compiled("one"));
+        b.tick();
+        // The first version still runs when the second one replaces it.
+        fs::write(b.folder.0.join("g"), "\x7fELF two").unwrap();
+        let update = Message::new("update").with("project", "/p").with("submitter", "agent:1").with("name", "x");
+        let m = b.ask(update.with("directory", b.folder.0.display()).with("program", "./g"));
+        assert!(m.get("error").is_none(), "{m:?}");
+        b.pass(2.0 * DAY, ROOM);
+        assert_eq!(b.copies(), 2);
+        b.exit(&b.running()[0], 1);
+        b.cleaned();
+        b.pass(DAY, ROOM);
+        assert_eq!(b.copies(), 1, "only the one that a retry would use");
+        b.pass(8.0 * DAY, ROOM);
+        assert_eq!(b.copies(), 0);
+        assert_eq!(b.log().matches("deleted_program_copy").count(), 2);
+        // The same program is copied again, and another one is not taken for it.
+        fs::write(b.folder.0.join("g"), "\x7fELF three").unwrap();
+        let m = b.verb("retry", "x", "agent:1");
+        has(&m, "error", "program_deleted");
+        assert!(m.get("hint").unwrap().contains("batchli update x --program ./g"), "{m:?}");
+        fs::write(b.folder.0.join("g"), "\x7fELF two").unwrap();
+        assert!(b.verb("retry", "x", "agent:1").get("error").is_none());
+        assert_eq!(b.copies(), 2, "also the one of the refused attempt, until the next cleaning");
+        b.finish_all();
+        has(&b.verb("results", "x", "agent:1"), "state", "done");
+        b.cleaned();
+        b.pass(3700.0, ROOM);
+        assert_eq!(b.copies(), 0, "finished work needs no copy");
+    }
+
+    #[test]
+    fn stopped_work_keeps_its_program() {
+        let mut b = Bench::new();
+        b.now = crate::computer::now();
+        assert_eq!(b.ask(b.compiled("one")).verb, "submitted");
+        b.verb("stop", "x", "agent:1");
+        b.pass(100.0 * DAY, ROOM);
+        assert_eq!(b.copies(), 1);
+        b.verb("kill", "x", "agent:1");
+        b.pass(3700.0, ROOM);
+        assert_eq!(b.copies(), 1, "a human may still change this");
+        b.pass(8.0 * DAY, ROOM);
+        assert_eq!(b.copies(), 0);
+    }
+
+    #[test]
+    fn stopped_work_can_be_killed_by_its_owner() {
+        let mut b = Bench::new();
+        for name in ["x", "y"] {
+            b.ask(run(name, &["a"]));
+        }
+        b.verb("stop", "x", "agent:1");
+        has(&b.verb("kill", "x", "agent:2"), "error", "not_yours");
+        has(&b.verb("kill", "x", "agent:1"), "state", "killed");
+        has(&b.verb("resume", "x", "agent:1"), "error", "killed");
+        b.verb("stop", "y", "human");
+        has(&b.verb("kill", "y", "agent:1"), "error", "ended_by_human");
+        has(&b.verb("results", "y", "agent:1"), "stopped_by", "human");
+        has(&b.verb("kill", "y", "human"), "state", "killed");
+        // Finished work is not turned into killed work.
+        b.ask(run("z", &["a"]));
+        b.finish_all();
+        has(&b.verb("kill", "z", "agent:1"), "state", "done");
+    }
+
+    #[test]
+    fn deleting_on_request() {
+        let mut b = Bench::with_a_failure();
+        let (good, _) = b.good_and_bad();
+        let delete = |by: &str| request("delete", by).with("name", "x");
+        has(&b.ask(delete("agent:2")), "error", "not_yours");
+        b.verb("rerun", "x", "agent:1");
+        b.tick();
+        let m = b.ask(delete("agent:1"));
+        has(&m, "error", "not_ended");
+        assert!(m.get("hint").unwrap().contains("--old"));
+        assert!(good.join("output/f").exists());
+        let m = b.ask(delete("agent:1").with("old", 1));
+        has(&m, "versions_deleted", "1");
+        assert!(!good.exists());
+        assert!(b.run_log(1).contains("request") && b.run_log(1).contains("end\trun=1"), "its log stays");
+        b.finish_all();
+        b.cleaned();
+        assert!(b.attempt(2, 0, 1).join("output").exists(), "the newest version was kept");
+        has(&b.ask(delete("human")), "versions_deleted", "1");
+        b.cleaned();
+        assert!(!b.attempt(2, 0, 1).exists() && !b.service.root.join("trash").exists());
+        // The results are still known, also after a restart, and the name can be used again.
+        b.restart("boot1");
+        let m = b.verb("results", "x", "agent:1");
+        has(&m, "done", "2");
+        has(&m, "compared_with_generation", "1");
+        has(&b.ask(delete("agent:1")), "versions_deleted", "0");
+        has(&b.verb("rerun", "x", "agent:1"), "generation", "3");
+    }
+
+    #[test]
+    fn what_another_run_waits_for_is_not_deleted() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a"]));
+        b.finish_all();
+        b.ask(run("y", &["a"]).with("after", "x"));
+        let m = b.verb("delete", "x", "agent:1");
+        has(&m, "error", "needed");
+        b.finish_all();
+        has(&b.verb("delete", "x", "agent:1"), "versions_deleted", "1");
+    }
+
+    #[test]
+    fn the_trash_of_an_earlier_service_is_emptied() {
+        let mut b = Bench::new();
+        fs::create_dir_all(b.service.root.join("trash/1/deep")).unwrap();
+        b.restart("boot1");
+        b.cleaned();
+        assert!(!b.service.root.join("trash").exists());
     }
 
     #[test]

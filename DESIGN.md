@@ -166,12 +166,22 @@ is a hash of the item's identity. `order` has the exact command, directory and v
 | Checkpoints | Until the job completes | 1. those of faded generations |
 | Outputs of failed attempts | 7 days | 2. |
 | Logs | 30 days, with a size limit | 3. |
-| Program versions and declared inputs | While a queued or running job, or a batch marked `--keep`, needs them | 4. the others. The results file then notes the deletion |
+| Program versions and declared inputs | While a queued, stopped or running job, or a batch marked `--keep`, needs them; those of failed items 7 days | 4. the others. The service's log notes the deletion |
 | Input log for replay (section 12) | 30 days | 5. |
-| Outputs of finished items | Until a human or agent deletes them | Never automatically |
+| Outputs of finished items | Until a human or agent deletes them, with `batchli delete` | Never automatically |
 | Results files, journal of past jobs, old plans | Always, compacted | Never automatically |
 
 `--keep` protects every record of a batch.
+
+- **Times count from the end of the run,** so nothing of a run that still works is touched.
+- **While the disk is so full that nothing starts,** outputs of failed attempts are kept for 1 hour, and if that is not
+  enough, logs for 1 day. Something that has just failed can still be examined.
+- **`delete NAME`** removes the files of ended versions of an experiment, `--old` those of all but the newest. The log and
+  the results stay. It is refused for the work of others, also after it has ended, and while a run that was submitted with
+  `--after` may still read the files.
+- **A `retry` after the copy of the program is gone** copies it again if it is still the same, and is refused otherwise.
+- **Deleting never delays the service.** Files are renamed into `<root>/trash`, and a thread with the lowest priority for
+  processor and disk deletes them.
 
 ## 3. Parts
 

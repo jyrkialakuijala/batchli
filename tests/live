@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Runs the real batchlid with the user's real systemd, but with its own socket, storage, slice and a small pool.
 
-    cargo build && tests/live
+    cargo build && tests/live               # everything
+    tests/live time_limit delete            # only these parts, without the one that kills the service
 
+With BATCHLI_TEST_SLICE=a-b everything runs inside the slice a-b.slice, for example one of low priority.
 Nothing is installed, and everything that was started is removed at the end. Independent parts run at the same time."""
 import concurrent.futures as cf
 import os
@@ -15,7 +17,7 @@ import time
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.environ.get("BATCHLI_TOOLS", os.path.join(HERE, "target", "debug"))
 ROOT = tempfile.mkdtemp(prefix="batchli-live-")
-SLICE = "batchlilive%d.slice" % os.getpid()
+SLICE = "%sbatchlilive%d.slice" % ("".join(p + "-" for p in [os.environ.get("BATCHLI_TEST_SLICE")] if p), os.getpid())
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("BATCHLI", "CLAUDE"))}
 ENV.update(BATCHLI_ROOT=ROOT + "/state", BATCHLI_SOCKET=ROOT + "/socket", BATCHLI_CONFIG=ROOT + "/config",
            BATCHLI_SLICE=SLICE, BATCHLI_SUBMITTER="agent:test")
@@ -99,6 +101,25 @@ def run_number(name):
     return next(w[4:] for line in lines if "name=" + name in line for w in line if w.startswith("run="))
 
 
+def delete():
+    for _ in range(2):
+        batchli("run", "--name", "old", "echo x > \"$BATCHLI_OUTPUT_DIR/{}\"", ":::", "a", "b")
+        batchli("wait", "old", "--timeout", "40")
+    first, second = (ROOT + "/state/projects/%s/old/g%d" % (os.path.basename(ROOT) + "-" + project_hash(), g) for g in (1, 2))
+    batchli("delete", "old", "--old")
+    assert not os.path.exists(first + "/a") and os.path.exists(second + "/a/a1/output/a")
+    assert batchli("delete", "old", env={"BATCHLI_SUBMITTER": "agent:other"}, code=1).stderr.startswith("error=not_yours")
+    batchli("delete", "old")
+    time.sleep(1)
+    assert sorted(os.listdir(second)) == ["log", "results.tsv"] and not os.path.exists(ROOT + "/state/trash")
+    assert batchli("results", "old").fields["done"] == "2"
+
+
+def project_hash():
+    name = os.path.basename(ROOT) + "-"
+    return next(d for d in os.listdir(ROOT + "/state/projects") if d.startswith(name))[len(name):]
+
+
 def long_log():
     batchli("run", "--name", "chatty", "yes {}", ":::", "a")
     got = batchli("wait", "chatty", "--timeout", "50", code=1).fields
@@ -121,13 +142,17 @@ def main():
     failed, process = 0, service()
     try:
         parts = [items_and_results, single_command, memory_cap, time_limit, children_end_with_their_job, stop_and_kill, environment,
-                 long_log, quiet_system_journal]
-        with cf.ThreadPoolExecutor(len(parts)) as pool:
+                 long_log, delete, quiet_system_journal]
+        chosen = sys.argv[1:]
+        parts = [p for p in parts if not chosen or p.__name__ in chosen]
+        with cf.ThreadPoolExecutor(len(parts) or 1) as pool:
             jobs = {pool.submit(part): part.__name__ for part in parts}
             for job in cf.as_completed(jobs):
                 problem = job.exception()
                 failed += problem is not None
                 print("ok     " if problem is None else "FAILED ", jobs[job], problem or "", flush=True)
+        if chosen:
+            return
         # The service is killed while jobs run: they go on, and nothing is counted twice or lost.
         batchli("run", "--name", "survive", "sleep 2; echo {}", ":::", *map(str, range(6)))
         time.sleep(0.7)
@@ -145,7 +170,8 @@ def main():
         process.wait()
         subprocess.run(["systemctl", "--user", "stop", SLICE])
         shutil.rmtree(ROOT)
-    sys.exit(failed > 0)
+        if failed:
+            sys.exit(1)
 
 
 main()

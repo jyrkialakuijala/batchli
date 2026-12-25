@@ -20,6 +20,9 @@ pub struct Config {
     pub danger_disk: u64,
     /// The most that one job may write to stdout, stderr and its reports together.
     pub log_limit: u64,
+    /// Seconds after the end of a run until the outputs of its failed attempts, and the logs of its items, are deleted.
+    pub keep_failed_output: f64,
+    pub keep_logs: f64,
     /// The cap of a program that has never run.
     pub first_memory: u64,
     /// Directories of projects with a share of their own, in percent. The others divide what is left.
@@ -45,6 +48,8 @@ impl Config {
             reserve_disk: 20_000_000_000,
             danger_disk: 5_000_000_000,
             log_limit: 1 << 30,
+            keep_failed_output: 7.0 * 86400.0,
+            keep_logs: 30.0 * 86400.0,
             first_memory: (memory / 16).max(1 << 30).min(pool_memory),
             shares: Vec::new(),
             other_job_memory: pool_memory / 2,

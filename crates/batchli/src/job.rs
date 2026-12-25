@@ -1,9 +1,10 @@
 //! `batchlid job FOLDER`: the first process of every job. It starts the program and records how it ended, so that the
 //! service can be restarted at any time without losing an outcome.
 
-use crate::files::{at, sync_folder};
+use crate::files::at;
 use crate::log::{tell, Level};
 use crate::secrets;
+use crate::wake;
 use batchli_core::message::Message;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
@@ -19,6 +20,8 @@ pub struct Order {
     pub environment: Vec<(String, String)>,
     /// The file with the values of `--env`, which are not written here.
     pub secrets: Option<PathBuf>,
+    /// Where to tell that the job has ended.
+    pub wake: Option<PathBuf>,
 }
 
 impl Order {
@@ -27,6 +30,7 @@ impl Order {
         self.command.iter().for_each(|c| m.push("arg", c));
         self.environment.iter().for_each(|(k, v)| m.push("env", format!("{k}={v}")));
         m.push_some("secrets", self.secrets.as_ref().map(|p| p.display()));
+        m.push_some("wake", self.wake.as_ref().map(|p| p.display()));
         m.encode()
     }
 
@@ -37,6 +41,7 @@ impl Order {
             command: m.all("arg").map(str::to_string).collect(),
             environment: m.all("env").filter_map(|e| e.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect(),
             secrets: m.get("secrets").map(PathBuf::from),
+            wake: m.get("wake").map(PathBuf::from),
         })
     }
 }
@@ -74,6 +79,9 @@ impl Record {
 
 /// The place for the record, with its disk space taken before the program starts. A program that fills the disk must not
 /// lose its own outcome.
+///
+/// The record is not forced to disk: the output is not either, and a record that survives a power failure without the
+/// output would be wrong. A record that is lost with the power means that the item runs again.
 struct Place {
     file: File,
     temporary: PathBuf,
@@ -85,7 +93,6 @@ impl Place {
         let temporary = folder.join(".exit");
         let mut file = File::create(&temporary)?;
         file.write_all(&[b' '; 4096])?;
-        file.sync_all()?;
         Ok(Place { file, temporary, folder: folder.to_path_buf() })
     }
 
@@ -95,11 +102,9 @@ impl Place {
             self.file.rewind()?;
             self.file.write_all(text.as_bytes())?;
             self.file.set_len(text.len() as u64)?;
-            self.file.sync_all()?;
             std::fs::rename(&self.temporary, self.folder.join("exit"))
         })();
-        at(&self.temporary, written)?;
-        sync_folder(&self.folder)
+        at(&self.temporary, written)
     }
 }
 
@@ -148,7 +153,11 @@ pub fn run(folder: &Path) -> Result<(), String> {
             Record { exit: Some(127), ..Record::default() }
         }
     };
-    place.write(&record)
+    let written = place.write(&record);
+    if let Some(path) = order.wake {
+        wake::wake(&path);
+    }
+    written
 }
 
 pub fn main(folder: &Path) -> i32 {
@@ -173,6 +182,7 @@ mod tests {
             command: command.iter().map(|c| c.to_string()).collect(),
             environment: vec![("PATH".into(), "/usr/bin:/bin".into()), ("X".into(), "a=b\nc".into())],
             secrets: None,
+            wake: None,
         };
         assert_eq!(Order::decode(&order.encode()).unwrap(), order);
         std::fs::write(folder.0.join("order"), order.encode()).unwrap();
@@ -224,6 +234,7 @@ mod tests {
             command: ["sh", "-c", "echo $KEY $X"].map(String::from).to_vec(),
             environment: vec![("PATH".into(), "/usr/bin:/bin".into()), ("X".into(), "own".into())],
             secrets: Some(secrets::path(&f.0, 1)),
+            wake: None,
         };
         assert_eq!(Order::decode(&order.encode()).unwrap(), order);
         std::fs::write(f.0.join("order"), order.encode()).unwrap();
@@ -246,6 +257,26 @@ mod tests {
         let f = Folder::new();
         order(&f, &["bash", "-c", "kill -TERM $$; sleep 5"]);
         assert_eq!(Record::read(&f.0).unwrap().signal, Some(15));
+    }
+
+    #[test]
+    fn the_service_is_woken_after_the_record_is_there() {
+        let f = Folder::new();
+        let socket = wake::open(&f.0).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let order = Order {
+            directory: f.0.clone(),
+            command: vec!["/bin/true".into()],
+            environment: vec![],
+            secrets: None,
+            wake: Some(wake::path(&f.0)),
+        };
+        assert_eq!(Order::decode(&order.encode()).unwrap(), order);
+        std::fs::write(f.0.join("order"), order.encode()).unwrap();
+        assert!(socket.recv(&mut [0; 8]).is_err());
+        run(&f.0).unwrap();
+        socket.recv(&mut [0; 8]).unwrap();
+        assert_eq!(Record::read(&f.0).unwrap().exit, Some(0));
     }
 
     #[test]

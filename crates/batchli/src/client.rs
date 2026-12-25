@@ -189,6 +189,11 @@ fn carry_out(command: Command) -> Result<i32, String> {
         Command::Resume { name, force } => forced(named("resume", &name)?, force),
         Command::Retry { name, force, environment } => with_secrets(forced(named("retry", &name)?, force), &environment)?,
         Command::Update { name, program, force } => forced(named("update", &name)?.with("program", program), force),
+        Command::Delete { name, old, force } => {
+            let mut m = forced(named("delete", &name)?, force);
+            m.push_some("old", old.then_some(1));
+            m
+        }
         Command::Rerun { name, program, environment } => {
             let mut m = with_secrets(named("rerun", &name)?, &environment)?;
             m.push_some("program", program);

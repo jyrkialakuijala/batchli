@@ -153,6 +153,11 @@ impl Run {
     pub fn unfinished(&self) -> bool {
         !self.running.is_empty() || (!self.waiting.is_empty() && !self.killed())
     }
+    /// When something last happened to this run.
+    pub fn latest(&self) -> f64 {
+        let ends = self.entries.iter().filter_map(|e| e.last.as_ref()).map(|l| l.time);
+        ends.chain(self.hold.as_ref().map(|h| h.time)).fold(self.submitted, f64::max)
+    }
     /// Find an item by its text, or by its number when no item has that text.
     pub fn find_item(&self, text: &str) -> Option<u32> {
         if let Some(i) = self.entries.iter().position(|e| e.item.text() == text) {
@@ -614,6 +619,20 @@ mod tests {
         start(&mut s, id, 1, G);
         end(&mut s, id, 1, Cause::Error);
         assert_eq!(s.runs[&id].failed, 1, "a retry starts with a clean count of errors");
+    }
+
+    #[test]
+    fn the_latest_change_of_a_run() {
+        let mut s = State::default();
+        let sub = submission(&s, "/p", "x", 2);
+        let id = submit(&mut s, sub);
+        assert_eq!(s.runs[&id].latest(), 1001.0, "its submission");
+        start(&mut s, id, 0, G);
+        end(&mut s, id, 0, Cause::Ok);
+        assert_eq!(s.runs[&id].latest(), 2010.0);
+        let hold = |time| Event::Held { run: id, kill: false, by: "human".into(), reason: String::new(), time };
+        s.apply(&hold(3000.0)).unwrap();
+        assert_eq!(s.runs[&id].latest(), 3000.0);
     }
 
     #[test]

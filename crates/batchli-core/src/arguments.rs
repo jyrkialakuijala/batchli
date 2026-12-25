@@ -53,12 +53,13 @@ pub enum Command {
     Retry { name: String, force: bool, environment: Vec<String> },
     Update { name: String, program: String, force: bool },
     Rerun { name: String, program: Option<String>, environment: Vec<String> },
+    Delete { name: String, old: bool, force: bool },
     Report { pairs: Vec<(String, String)> },
     Help,
     Version,
 }
 
-const VERBS: &str = "run, wait, results, status, logs, stop, resume, kill, retry, update, rerun, report";
+const VERBS: &str = "run, wait, results, status, logs, stop, resume, kill, retry, update, rerun, delete, report";
 
 /// Check the value of `--env`: NAME or NAME=VALUE.
 fn variable(v: &str) -> Result<String, Refusal> {
@@ -198,6 +199,7 @@ fn known_options(verb: &str) -> String {
         "rerun" => &[(&["--program"], true)],
         "retry" => &[(&["--failed"], false), (&["--force"], false)],
         "resume" => &[(&["--force"], false)],
+        "delete" => &[(&["--old"], false), (&["--force"], false)],
         _ => &[],
     };
     if known.is_empty() {
@@ -304,6 +306,17 @@ pub fn parse(words: &[String]) -> Result<Command, Refusal> {
             })?;
             Ok(Command::Rerun { name, program, environment })
         }
+        "delete" => {
+            let (mut old, mut force) = (false, false);
+            let name = one_name("delete", rest, &[(&["--old"], false), (&["--force"], false)], |o, _| {
+                match o {
+                    "--old" => old = true,
+                    _ => force = true,
+                }
+                Ok(())
+            })?;
+            Ok(Command::Delete { name, old, force })
+        }
         "report" => {
             if rest.is_empty() {
                 return refuse("batchli report needs a result", "Write: batchli report score=0.91");
@@ -318,7 +331,8 @@ pub fn parse(words: &[String]) -> Result<Command, Refusal> {
                 }
                 "ps" | "list" | "ls" | "jobs" | "queue-status" | "squeue" | "top" => "Use: batchli status",
                 "continue" | "unpause" => "Use: batchli resume NAME",
-                "cancel" | "rm" | "abort" | "pause" | "delete" | "scancel" => {
+                "rm" | "remove" | "clean" | "purge" | "prune" => "Use: batchli delete NAME, for the files of a run that has ended",
+                "cancel" | "abort" | "pause" | "scancel" => {
                     "Use: batchli stop NAME (can be resumed) or batchli kill NAME (for good)"
                 }
                 "output" | "log" | "cat" | "show" => "Use: batchli logs NAME ITEM",
@@ -625,6 +639,8 @@ mod tests {
             (&["continue", "s7"], "resume"),
             (&["output", "s7", "17"], "logs"),
             (&["cancel", "--force", "s7"], "kill"),
+            (&["rm", "s7"], "batchli delete"),
+            (&["delete", "s7", "--all"], "--old"),
             (&["ps"], "status"),
             (&["list"], "status"),
             (&["peek", "s7"], "results"),
@@ -690,6 +706,8 @@ mod tests {
         let stop = Command::Stop { name: "s".into(), reason: Some("worse".into()), force: true };
         assert_eq!(ok(&["stop", "s", "--reason", "worse", "--force"]), stop);
         assert_eq!(ok(&["kill", "s"]), Command::Kill { name: "s".into(), reason: None, force: false });
+        assert_eq!(ok(&["delete", "s"]), Command::Delete { name: "s".into(), old: false, force: false });
+        assert_eq!(ok(&["delete", "--old", "s", "--force"]), Command::Delete { name: "s".into(), old: true, force: true });
         assert_eq!(ok(&["resume", "s"]), Command::Resume { name: "s".into(), force: false });
         assert_eq!(ok(&["retry", "s", "--failed"]), Command::Retry { name: "s".into(), force: false, environment: vec![] });
         assert_eq!(ok(&["retry", "s", "--env", "K"]), Command::Retry { name: "s".into(), force: false, environment: words(&["K"]) });

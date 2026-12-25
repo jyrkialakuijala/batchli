@@ -42,6 +42,18 @@ pub fn tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), length > limit))
 }
 
+/// The disk space of everything in a folder, without following links.
+pub fn disk_size(folder: &Path) -> u64 {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => disk_size(&e.path()),
+            Ok(m) => std::os::unix::fs::MetadataExt::blocks(&m) * 512,
+            Err(_) => 0,
+        })
+        .sum()
+}
+
 /// `<root>/projects/<project>-<hash>/<name>/g<generation>`. The hash tells projects with equal folder names apart.
 pub fn run_folder(root: &Path, run: &Run) -> PathBuf {
     let last = run.project.rsplit('/').next().unwrap_or("");

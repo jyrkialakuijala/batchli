@@ -2,10 +2,13 @@
 
 use crate::computer::{cpu_seconds, needed_memory};
 use crate::job::Record;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
+/// Jobs that are started at the same time. systemd handles the requests one after another, but each takes several steps,
+/// and to wait for each job in turn would take most of the time of a run with short items.
+const STARTERS: usize = 8;
 /// Seconds between the request to stop and the kill.
 pub const GRACE: u32 = 30;
 
@@ -35,20 +38,43 @@ pub struct End {
 }
 
 pub trait Launcher {
-    fn start(&mut self, launch: &Launch) -> Result<(), String>;
+    /// Start all of these, and tell for each whether it worked.
+    fn start(&mut self, launches: &[Launch]) -> Vec<Result<(), String>>;
     fn observe(&mut self, unit: &str, folder: &Path) -> Observation;
     /// Ask it to end, and kill it after `GRACE`.
     fn stop(&mut self, unit: &str) -> Result<(), String>;
     fn kill(&mut self, unit: &str) -> Result<(), String>;
-    /// The outcome is on disk; nothing about the unit is needed any more.
-    fn forget(&mut self, unit: &str);
+    /// The outcomes are on disk; nothing about these units is needed any more.
+    fn forget(&mut self, units: &[String]);
 }
 
 pub struct Systemd {
     /// The program that contains `batchlid job`.
     program: PathBuf,
     slice: String,
-    groups: HashMap<String, PathBuf>,
+    /// The control group of the slice, once it is known. Those of the jobs are inside.
+    group: Option<PathBuf>,
+}
+
+/// Do something with each element on several threads. The results are in the order of the elements.
+fn in_parallel<T: Sync, R: Send>(all: &[T], threads: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let results: Mutex<Vec<Option<R>>> = Mutex::new(all.iter().map(|_| None).collect());
+    let queue = Mutex::new(all.iter().enumerate());
+    let worker = || loop {
+        let Some((i, element)) = queue.lock().ok().and_then(|mut q| q.next()) else { return };
+        let result = work(element);
+        if let Ok(mut r) = results.lock() {
+            r[i] = Some(result);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(all.len()) {
+            // Without another thread, this one does all the work.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, worker);
+        }
+        worker();
+    });
+    results.into_inner().map(|r| r.into_iter().flatten().collect()).unwrap_or_default()
 }
 
 fn call(program: &str, words: &[&str]) -> Result<String, String> {
@@ -67,7 +93,7 @@ fn property<'a>(text: &'a str, key: &str) -> &'a str {
 
 impl Systemd {
     pub fn new(program: PathBuf, slice: &str) -> Self {
-        Systemd { program, slice: slice.to_string(), groups: HashMap::new() }
+        Systemd { program, slice: slice.to_string(), group: None }
     }
 
     /// Cap all jobs together, so that even a mistake in the service cannot use more than the pool.
@@ -98,24 +124,22 @@ impl Systemd {
     }
 
     fn group(&mut self, unit: &str) -> Option<PathBuf> {
-        if let Some(path) = self.groups.get(unit) {
-            return Some(path.clone());
+        if self.group.is_none() {
+            let text = call("systemctl", &["--user", "show", &self.slice, "-p", "ControlGroup"]).ok()?;
+            let group = property(&text, "ControlGroup").trim_start_matches('/');
+            self.group = (!group.is_empty()).then(|| Path::new("/sys/fs/cgroup").join(group));
         }
-        let text = call("systemctl", &["--user", "show", unit, "-p", "ControlGroup"]).ok()?;
-        let group = property(&text, "ControlGroup").trim_start_matches('/');
-        if group.is_empty() {
-            return None;
-        }
-        let path = Path::new("/sys/fs/cgroup").join(group);
-        self.groups.insert(unit.to_string(), path.clone());
-        Some(path)
+        self.group.as_ref().map(|g| g.join(unit))
     }
 }
 
 impl Launcher for Systemd {
-    fn start(&mut self, launch: &Launch) -> Result<(), String> {
-        let words = self.words(launch);
-        call("systemd-run", &words.iter().map(String::as_str).collect::<Vec<_>>()).map(drop)
+    fn start(&mut self, launches: &[Launch]) -> Vec<Result<(), String>> {
+        let this = &*self;
+        in_parallel(launches, STARTERS, |launch| {
+            let words = this.words(launch);
+            call("systemd-run", &words.iter().map(String::as_str).collect::<Vec<_>>()).map(drop)
+        })
     }
 
     fn observe(&mut self, unit: &str, folder: &Path) -> Observation {
@@ -136,7 +160,10 @@ impl Launcher for Systemd {
             Ok(text) => text,
             Err(e) => return Observation::Unknown(e),
         };
-        if record.is_none() && matches!(property(&text, "ActiveState"), "active" | "activating" | "deactivating") {
+        // A job tells that it has ended just before its first process does. Until that is gone, systemd may not know yet
+        // whether memory or time was the reason.
+        let state = property(&text, "ActiveState");
+        if matches!(state, "active" | "activating") || (record.is_none() && state == "deactivating") {
             return Observation::Running { memory: 0, cpu: 0.0 };
         }
         let result = property(&text, "Result");
@@ -153,10 +180,12 @@ impl Launcher for Systemd {
         call("systemctl", &["--user", "kill", "--signal=KILL", unit]).map(drop)
     }
 
-    fn forget(&mut self, unit: &str) {
-        self.groups.remove(unit);
+    fn forget(&mut self, units: &[String]) {
         // Failed units stay until they are reset. For the others this is an error without consequences.
-        let _ = call("systemctl", &["--user", "reset-failed", unit]);
+        for some in units.chunks(1000) {
+            let words = ["--user", "reset-failed"].into_iter().chain(some.iter().map(String::as_str));
+            let _ = call("systemctl", &words.collect::<Vec<_>>());
+        }
     }
 }
 
@@ -176,6 +205,30 @@ mod tests {
         assert!(!words.iter().any(|w| w.starts_with("RuntimeMaxSec")));
         launch.timeout = Some(1.5);
         assert!(systemd.words(&launch).contains(&"RuntimeMaxSec=1.500".to_string()));
+    }
+
+    #[test]
+    fn work_in_parallel_keeps_its_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (count, threads) in [(0, 8), (1, 8), (3, 8), (100, 8), (5, 1)] {
+            let all: Vec<usize> = (0..count).collect();
+            let done = AtomicUsize::new(0);
+            let results = in_parallel(&all, threads, |&i| {
+                done.fetch_add(1, Ordering::Relaxed);
+                i * 2
+            });
+            assert_eq!(results, all.iter().map(|i| i * 2).collect::<Vec<_>>());
+            assert_eq!(done.into_inner(), count, "each once");
+        }
+        // Two that wait for each other can only end when they run at the same time.
+        let barrier = std::sync::Barrier::new(2);
+        in_parallel(&[1, 2], 2, |_| drop(barrier.wait()));
+    }
+
+    #[test]
+    fn a_job_that_could_not_start_does_not_hide_the_others() {
+        let results = in_parallel(&["true", "false", "true"], 3, |p| call(p, &[]).map(drop));
+        assert_eq!(results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true]);
     }
 
     #[test]

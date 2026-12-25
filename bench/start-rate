@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""How many very short items does the service finish per second, and how much processor time does it need itself?
+
+    bench/start-rate [--tools FOLDER] [--items 200] [--cpus 8] [--rounds 3]      # needs cargo build before
+
+A real batchlid with its own storage, socket and slice runs `true` for each item, with real systemd units. Give two
+folders with --tools to compare two versions; their rounds alternate, so that other load on the computer hits both. With BATCHLI_TEST_SLICE=a-b the items run in a-b.slice."""
+import argparse
+import os
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def measure(tools, items, cpus):
+    root = tempfile.mkdtemp(prefix="batchli-rate-")
+    slice_name = "%sbatchlirate%d.slice" % ("".join(p + "-" for p in [os.environ.get("BATCHLI_TEST_SLICE")] if p), os.getpid())
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("BATCHLI", "CLAUDE"))}
+    env.update(BATCHLI_ROOT=root + "/state", BATCHLI_SOCKET=root + "/socket", BATCHLI_CONFIG=root + "/config",
+               BATCHLI_SLICE=slice_name, BATCHLI_SUBMITTER="agent:rate")
+    with open(root + "/config", "w") as f:
+        f.write("pool_memory=1G\npool_cpus=%d\nfirst_memory=50M\nreserve_memory=2G\nreserve_disk=1G\n" % cpus)
+
+    def batchli(*words):
+        return subprocess.run([tools + "/batchli", *words], env=env, cwd=root, capture_output=True, text=True)
+
+    service = subprocess.Popen([tools + "/batchlid"], env=env, stderr=subprocess.DEVNULL)
+    try:
+        while batchli("status").returncode != 0:
+            time.sleep(0.05)
+        start = time.monotonic()
+        batchli("run", "--name", "rate", "true", "{}", ":::", *map(str, range(items)))
+        done = batchli("wait", "rate", "--timeout", "120")
+        elapsed = time.monotonic() - start
+        assert "done=%d\n" % items in done.stdout, done.stdout + done.stderr
+        fields = open("/proc/%d/stat" % service.pid).read().rsplit(")", 1)[1].split()
+        cpu = sum(map(int, fields[11:15])) / os.sysconf("SC_CLK_TCK")
+        return items / elapsed, cpu / items
+    finally:
+        service.kill()
+        service.wait()
+        subprocess.run(["systemctl", "--user", "stop", slice_name], capture_output=True)
+        shutil.rmtree(root)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--tools", action="append")
+    p.add_argument("--items", type=int, default=200)
+    p.add_argument("--cpus", type=int, default=8)
+    p.add_argument("--rounds", type=int, default=3)
+    a = p.parse_args()
+    folders = [os.path.abspath(t) for t in a.tools or [HERE + "/target/debug"]]
+    results = {t: [] for t in folders}
+    for i in range(a.rounds):
+        for t in folders:
+            results[t].append(measure(t, a.items, a.cpus))
+            print("round %d: %6.1f items/s, %.4f s of processor time per item  %s" % ((i + 1,) + results[t][-1] + (t,)), flush=True)
+    for t in folders:
+        print("median:  %6.1f items/s, %.4f s of processor time per item  %s"
+              % (tuple(statistics.median(column) for column in zip(*results[t])) + (t,)))
+
+
+main()
