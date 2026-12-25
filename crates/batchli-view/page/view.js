@@ -178,6 +178,10 @@ function details(r) {
 }
 
 function list(id, runs, none) {
+  // Text that is being copied stays, but then the page says that this list is not up to date.
+  const chosen = getSelection(), paused = !chosen.isCollapsed && chosen.rangeCount > 0 && chosen.getRangeAt(0).intersectsNode($(id));
+  $(id + 'note').textContent = paused ? 'Not updated while text in it is selected' : '';
+  if (paused) return;
   const focus = $(id).contains(document.activeElement) && document.activeElement.dataset.run;
   const scrolled = [...$(id).querySelectorAll('.scroll')].map(s => s.scrollLeft);
   $(id).innerHTML = runs.map(run).join('') || `<p class="soft">${none}</p>`;
@@ -191,10 +195,8 @@ function draw() {
   describe();
   meters();
   if ($('tip').hidden) chart();
-  if (!String(getSelection())) { // do not take away text that is being copied
-    list('active', picture.runs.filter(r => !r.ended), 'Nothing runs or waits.');
-    list('ended', picture.runs.filter(r => r.ended), 'Nothing has ended yet.');
-  }
+  list('active', picture.runs.filter(r => !r.ended), 'Nothing runs or waits.');
+  list('ended', picture.runs.filter(r => r.ended), 'Nothing has ended yet.');
 }
 
 let busy = false;
@@ -226,6 +228,12 @@ async function round() {
     draw();
   });
   document.addEventListener('visibilitychange', round);
+  let selected = false;
+  document.addEventListener('selectionchange', () => {
+    const was = selected;
+    selected = !getSelection().isCollapsed;
+    if (was && !selected) setTimeout(draw); // catch up at once
+  });
   $('svg').addEventListener('pointermove', hover);
   $('svg').addEventListener('pointerleave', leave);
   new ResizeObserver(() => now && chart()).observe($('chart'));
