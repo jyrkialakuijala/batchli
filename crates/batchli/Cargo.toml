@@ -17,6 +17,10 @@ path = "src/main_client.rs"
 name = "batchlid"
 path = "src/main_service.rs"
 
+[[bin]]
+name = "batchli-top"
+path = "src/main_top.rs"
+
 [dependencies]
 batchli-core = { path = "../batchli-core" }
 libc = "0.2"

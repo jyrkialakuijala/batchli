@@ -116,7 +116,7 @@ fn lock(root: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn read_config() -> Result<Config, String> {
+pub fn read_config() -> Result<Config, String> {
     // SAFETY: sysconf has no preconditions.
     let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32;
     let gpus = u32::from(Path::new("/dev/nvidia0").exists());

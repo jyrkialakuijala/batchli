@@ -5,8 +5,8 @@ letting them take the workstation down.
 
 > **Status: early code, in first real use.** The first version of the service and its commands passes its unit tests and
 > has run thousands of tiny jobs, but few real experiments yet. Helpers do not exist yet. A
-> page in the browser shows allocations and progress, without planned work or controls. Protection
-> with stock systemd settings and two small scripts is in [baseline/](baseline/README.md).
+> page in the browser and `batchli-top` in a terminal show allocations and progress, without planned work or
+> controls. Protection with stock systemd settings and two small scripts is in [baseline/](baseline/README.md).
 
 The name means a small batch processing system: *-li* is a Swiss German diminutive.
 
@@ -45,7 +45,7 @@ No administrator rights are needed. Every setting in `service/config.example` is
 
 ```
 cargo build --release
-install -m755 target/release/batchli target/release/batchlid ~/.local/bin/
+install -m755 target/release/{batchli,batchlid,batchli-top} ~/.local/bin/
 mkdir -p ~/.config/batchli ~/.config/systemd/user
 cp service/batchlid.service service/batchli.slice ~/.config/systemd/user/
 cp --update=none service/config.example ~/.config/batchli/config
@@ -54,7 +54,14 @@ systemctl --user daemon-reload
 systemctl --user enable --now batchlid.service       # after an update: systemctl --user restart batchlid
 ```
 
-The page that shows allocations and progress needs Python, and Rust with the target `wasm32-unknown-unknown`:
+To watch the queue, run `batchli-top` in a terminal: memory, threads, progress, what waits and why, and what has ended.
+It takes about 5 MiB of memory and 0.2 % of one thread, so it can stay open. `batchli-top --once` prints the picture
+once.
+
+![batchli-top in a terminal: bars for memory and threads, the progress of each experiment, and what has ended](docs/batchli-top.svg)
+
+The page in a browser also has a chart over time and the items of each run. It needs Python, and Rust with the
+target `wasm32-unknown-unknown`:
 
 ```
 crates/batchli-view/build                            # or: RUST_WASM=/path/of/another/rust crates/batchli-view/build
