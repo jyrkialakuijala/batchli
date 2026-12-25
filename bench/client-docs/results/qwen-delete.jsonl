@@ -1,0 +1,3 @@
+{"model": "pi:llama.cpp/unsloth/Qwen4-35B-A3B-GGUF:IQ4_XS", "sample": 0, "models_used": ["pi:llama.cpp/unsloth/Qwen4-35B-A3B-GGUF:IQ4_XS"], "answers": {"d_old": "batchli delete sweep7 --old", "d_all": "batchli delete sweep7"}, "cost": 0, "seconds": 4}
+{"model": "pi:llama.cpp/unsloth/Qwen4-35B-A3B-GGUF:IQ4_XS", "sample": 1, "models_used": ["pi:llama.cpp/unsloth/Qwen4-35B-A3B-GGUF:IQ4_XS"], "answers": {"d_old": "batchli delete sweep7 --old", "d_all": "batchli delete sweep7"}, "cost": 0, "seconds": 8}
+{"model": "pi:llama.cpp/unsloth/Qwen4-35B-A3B-GGUF:IQ4_XS", "sample": 2, "models_used": ["pi:llama.cpp/unsloth/Qwen4-35B-A3B-GGUF:IQ4_XS"], "answers": {"d_old": "batchli delete sweep7 --old", "d_all": "batchli delete sweep7"}, "cost": 0, "seconds": 12}

@@ -1,0 +1,4 @@
+{
+  "d_old": "The experiment sweep7 has been run in five versions, and their output files fill the disk. Only the newest version still matters. Free the space of the others.",
+  "d_all": "The experiment sweep7 has ended and nobody needs any of its output files any more. Free their disk space."
+}

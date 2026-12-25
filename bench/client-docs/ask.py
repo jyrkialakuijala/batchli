@@ -28,11 +28,12 @@ LOCAL = threading.Lock()    # a local model answers one request at a time
 
 def ask_pi(model, prompt, tasks):
     prompt += "\n\nAnswer with one JSON object and nothing else. Its keys are the task names, its values are strings."
+    # Extensions stay on: one of them is the provider for llama.cpp servers.
     with LOCAL, tempfile.TemporaryDirectory() as empty:
         done = subprocess.run(
-            ["pi", "-p", "--no-session", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files",
+            ["pi", "-p", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files",
              "--no-prompt-templates", "--no-approve", "--thinking", "low", "--model", model, "--system-prompt", SYSTEM],
-            input=prompt, capture_output=True, text=True, cwd=empty, timeout=400)
+            input=prompt, capture_output=True, text=True, cwd=empty, timeout=900)
     return parse_object(done.stdout, tasks, done.stderr)
 
 

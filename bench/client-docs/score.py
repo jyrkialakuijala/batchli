@@ -42,13 +42,18 @@ HELD_OUT = {
     "h_report": r"batchli report (loss=0\.2 steps=500|steps=500 loss=0\.2)|@batchli (loss=0\.2 steps=500|steps=500 loss=0\.2).*>&2",
     "h_abandon": r"^batchli kill frames( --reason .*)?$",
 }
+DELETE = {
+    "d_old": r"^batchli delete (--old sweep7|sweep7 --old)$",
+    "d_all": r"^batchli delete sweep7$",
+}
 RIGHT.update(HELD_OUT)
+RIGHT.update(DELETE)
 OPTION = {"name": r"--name sweep7", "limit_parallel": r"-j ?4\b", "memory": r"--mem 20G", "threads": r"--cpus 8\b",
           "gpu": r"--gpus 1\b", "time_limit": r"--timeout (10m|600s?)\b", "restartable": r"--retries [1-9]",
           "preview": r"--dry-run\b", "exclusive": r"--exclusive\b", "extra_file": r"--send model\.bin"}
 KNOWN = set("--name --colsep --timeout --count --mem --cpus --gpus --send --exclusive --retries --after --failed --program "
-            "--dry-run --reason --arg-file -a -j --".split())
-VERBS = set("run wait results status logs stop resume kill retry update rerun report".split())
+            "--dry-run --reason --old --arg-file -a -j --".split())
+VERBS = set("run wait results status logs stop resume kill retry update rerun delete report".split())
 ANSWERS = {"q_client_dies": "yes", "q_repeat": "no", "q_twice": "yes", "q_shared_file": "no", "q_memory": "no",
            "q_oom": "no", "q_single_retry": "no", "q_order": "no", "q_nested": "no", "q_human_kill": "no",
            "q_failed_output": "no", "q_unit": "90", "q_update": "no"}
