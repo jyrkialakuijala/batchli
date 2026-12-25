@@ -125,6 +125,12 @@ systemctl --user enable --now batchli-relay.socket
 batchli-relay link                                   # prints the address, which works on this computer only
 ```
 
+## Compiling on another computer
+
+`remote/remote-cargo build --release` compiles a Rust project on another Ubuntu computer over SSH and copies the programs
+back. It is a separate script, and only its first call, which prepares the other computer, may ask for a password. See
+[remote/](remote/README.md).
+
 ## When memory runs out
 
 A shortage of memory should end jobs, not the queue:

@@ -1,0 +1,298 @@
+#!/bin/bash
+# Compile a Rust project on another Ubuntu computer, over SSH. See remote/README.md.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+
+usage() {
+    cat <<'END'
+remote-cargo [--host HOST] [--also FILE]... [+TOOLCHAIN] build|test|check|clippy|... [ARGUMENTS OF CARGO]
+    Sends the sources of this project, runs cargo there, and copies what `build` made to target/remote/HOST/.
+remote-cargo --setup HOST     prepare a computer; run this in a terminal, because it may ask for passwords
+remote-cargo --status [HOST]  what is installed there, and how busy it is
+remote-cargo --clean [HOST]   delete the copy of this project there
+
+HOST is a name from ~/.ssh/config, or user@address. Without it: $REMOTE_CARGO_HOST, or the first line of
+~/.config/batchli/build-host.
+--also sends an untracked file. Of these only *.rs, Cargo.toml and Cargo.lock go by themselves.
+END
+}
+
+die() { echo "remote-cargo: $*" >&2; exit 2; }
+say() { echo "remote-cargo: $*" >&2; }
+
+default_file=${XDG_CONFIG_HOME:-$HOME/.config}/batchli/build-host
+host=${REMOTE_CARGO_HOST:-}
+[[ -n $host || ! -r $default_file ]] || read -r host <"$default_file" || true
+also=()
+action=cargo
+while (($#)); do
+    case $1 in
+        --host) host=${2:?--host needs a name}; shift 2 ;;
+        --also) also+=("${2:?--also needs a file}"); shift 2 ;;
+        --setup | --status | --clean) action=${1#--}; shift; if (($#)); then host=$1; shift; fi ;;
+        -h | --help) usage; exit 0 ;;
+        *) break ;;
+    esac
+done
+[[ $action != cargo ]] || (($#)) || { usage >&2; exit 2; }
+[[ -n $host ]] || die "which computer? Use --host HOST, or write it to $default_file"
+[[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:%-]*$ ]] || die "$host is not the name of a computer"
+
+work=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/remote-cargo.XXXXXX")
+# REMOTE_CARGO_SSH may contain options too, such as "ssh -F other-config".
+read -ra ssh <<<"${REMOTE_CARGO_SSH:-ssh}"
+# All steps share one connection.
+quiet=("${ssh[@]}" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ControlPath="$work/connection")
+finish() {
+    "${quiet[@]}" -O exit "$host" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+
+# Run a script there. SSH hands one line to a shell, so every word is quoted for it.
+there() {
+    local script=$1 line
+    shift
+    line=$(printf '%q ' bash -c "$script" remote-cargo "$@")
+    "${quiet[@]}" "$host" "$line"
+}
+
+connect() { "${quiet[@]}" -M -N -f "$host" >/dev/null 2>"$work/problem"; }
+need_connection() {
+    connect || { cat "$work/problem" >&2; die "no connection to $host with a key. In a terminal: remote-cargo --setup $host"; }
+}
+
+version=$(rustc -vV | sed -n 's/^release: //p')
+# What must work there, and the package that brings it. C and C++ are for crates that contain such code.
+needed=(cc:build-essential c++:build-essential make:build-essential python3:python3 pkg-config:pkg-config rsync:rsync curl:curl)
+# rustup is not in the PATH of a command over SSH.
+environment='export PATH="$HOME/.cargo/bin:$PATH"; '
+
+missing() {
+    # shellcheck disable=SC2016
+    there 'for p; do command -v "${p%%:*}" >/dev/null || echo "${p#*:}"; done | sort -u' "${needed[@]}"
+}
+has_rust() {
+    there "$environment"'[[ $(cargo -V 2>/dev/null) == "cargo $1 "* ]] || rustup run "$1" cargo -V >/dev/null 2>&1' "$version"
+}
+
+status() {
+    there "$environment"'
+        . /etc/os-release
+        echo "system     $PRETTY_NAME, $(uname -m), $(ldd --version | sed -n "1s/.* /glibc /p")"
+        echo "processor  $(nproc) threads, load $(cut -d" " -f1 /proc/loadavg)"
+        echo "memory     $(free -g | awk "/^Mem/{print \$7 \" of \" \$2 \" GiB available\"}")"
+        echo "disk       $(df -h --output=avail "$HOME" | tail -1 | tr -d " ") free in $HOME"
+        echo "C++        $(c++ --version 2>/dev/null | head -1 || true)"
+        echo "python     $(python3 -V 2>/dev/null || true)"
+        echo "cuda       $(command -v nvcc || echo "none: crates that need it do not compile there")"'
+    local lack
+    lack=$(missing | paste -sd' ')
+    echo "packages   ${lack:+missing: }${lack:-all there}"
+    if has_rust; then echo "rust       $version, as here"; else echo "rust       $version, which is used here, is missing"; fi
+}
+
+setup() {
+    if ! connect; then
+        [[ -t 0 ]] || { cat "$work/problem" >&2; die "run --setup in a terminal: it has to ask for the password of $host"; }
+        say "no key opens $host yet. ssh-copy-id installs your public key and asks for the password of that account"
+        ssh-copy-id "$host"
+        need_connection
+    fi
+    local lack how
+    lack=$(missing | paste -sd' ')
+    if [[ -n $lack ]]; then
+        # shellcheck disable=SC2016
+        how=$(there 'if ((EUID == 0)); then echo root; elif sudo -n true 2>/dev/null; then echo sudo
+            elif id -nG | grep -qwE "sudo|admin"; then echo ask-sudo; else echo ask-root; fi')
+        local install="export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y $lack" line
+        line=$(printf '%q ' bash -c "$install")
+        say "installing there: $lack"
+        case $how in
+            root) there "$install" ;;
+            sudo) there "sudo -n $line" ;;
+            *)
+                [[ -t 0 ]] || die "run --setup in a terminal: it has to ask for a password"
+                # The password goes from the terminal to sudo or su there. This script never sees it.
+                if [[ $how == ask-sudo ]]; then
+                    "${quiet[@]}" -t "$host" "sudo $line"
+                else
+                    say "$host asks for the password of root"
+                    "${quiet[@]}" -t "$host" "su -c $(printf %q "$line")"
+                fi
+                ;;
+        esac
+    fi
+    if ! has_rust; then
+        say "installing Rust $version there, in the home folder, without administrator rights"
+        there "$environment"'set -e
+            if ! command -v rustup >/dev/null; then
+                f=$(mktemp); trap "rm -f \"$f\"" EXIT
+                curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs -o "$f"
+                sh "$f" -y --profile minimal --default-toolchain none --no-modify-path
+            fi
+            rustup toolchain install "$1" --profile minimal --component clippy' "$version" >&2
+    fi
+    status
+    if [[ ! -e $default_file ]]; then
+        mkdir -p "$(dirname "$default_file")"
+        echo "$host" >"$default_file"
+        say "$host is now the default, in $default_file"
+    fi
+}
+
+find_project() {
+    local manifest
+    manifest=$(cargo locate-project --workspace --message-format plain)
+    top=$(git -C "$(dirname "$manifest")" rev-parse --show-toplevel 2>/dev/null) ||
+        die "$(dirname "$manifest") is not in a git repository, which tells what belongs to the project"
+    here=$(realpath --relative-to="$top" .)
+    folder=".cache/remote-cargo/$(basename "$top" | tr -c 'A-Za-z0-9\n' -)-$(printf %s "$(hostname):$top" | sha256sum | cut -c1-12)"
+}
+
+# What belongs to the project, each name ended by a 0.
+list_files() {
+    local f skipped=()
+    while IFS= read -rd '' f; do
+        # Deleted, but not yet in git.
+        [[ -e $top/$f || -L $top/$f ]] && printf '%s\0' "$f"
+    done < <(git -C "$top" ls-files -z)
+    while IFS= read -rd '' f; do
+        case $f in
+            *.rs | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock) printf '%s\0' "$f" ;;
+            *) skipped+=("$f") ;;
+        esac
+    done < <(git -C "$top" ls-files -zo --exclude-standard)
+    for f in "${also[@]}"; do
+        [[ -f $f ]] || die "--also $f: no such file"
+        f=$(realpath -s --relative-to="$top" "$f")
+        [[ $f != ../* ]] || die "--also $f is outside the project"
+        printf '%s\0' "$f"
+    done
+    for f in "${skipped[@]}"; do
+        [[ " ${also[*]} " == *" $f "* ]] || say "not sent, because git does not know it: $f"
+    done
+}
+
+# Dependencies by path must be inside the project, or they would be missing there.
+check_paths() {
+    cargo metadata --format-version 1 --offline 2>/dev/null >"$work/metadata" || return 0
+    python3 -I - "$top" "$work/metadata" <<'END' || die "these are outside $top, so they cannot be sent"
+import json, os, sys
+top = os.path.realpath(sys.argv[1]) + "/"
+paths = [p["manifest_path"] for p in json.load(open(sys.argv[2]))["packages"] if p["source"] is None]
+outside = [p for p in paths if not os.path.realpath(p).startswith(top)]
+print("\n".join(outside), end="\n" if outside else "", file=sys.stderr)
+sys.exit(bool(outside))
+END
+}
+
+send() {
+    list_files | sort -zu >"$work/files"
+    # Without the times of files here: cargo compares them with those of its own files there, and the clocks may differ.
+    # So a changed file gets the time of its arrival, and an unchanged one, by checksum, keeps its own.
+    rsync -lpc --from0 --files-from="$work/files" -e "$(printf '%q ' "${quiet[@]}")" "$top/" "$host:$folder/source/"
+    # What was sent before, and is gone here.
+    there 'set -e; cd "$1"; cat >files.new; touch files
+        comm -z23 files files.new | (cd source && xargs -0r rm -f --)
+        mv files.new files' "$folder" <"$work/files"
+}
+
+run_cargo() {
+    local toolchain='' fetch='' a
+    if [[ $1 == +* ]]; then toolchain=${1#+}; shift; fi
+    for a; do
+        [[ $a != -- ]] || break
+        case $a in --target-dir* | --manifest-path*) die "${a%%=*} would mean another place there" ;; esac
+    done
+    find_project
+    # Two calls for one project would change the files under each other.
+    exec 9>"${XDG_RUNTIME_DIR:-/tmp}/remote-cargo-$(basename "$folder").lock"
+    flock -n 9 || { say "waiting for another remote-cargo of this project"; flock 9; }
+    need_connection
+    check_paths
+    local machine
+    machine=$(there 'mkdir -p "$1/source" && uname -m; command -v rsync >/dev/null || echo no-rsync' "$folder")
+    [[ $machine != *no-rsync* ]] || die "$host has no rsync. In a terminal: remote-cargo --setup $host"
+    send
+
+    local words=("$@")
+    if [[ $1 == build && " $* " != *" --message-format"* ]]; then
+        fetch=yes
+        words=(build --message-format=json-render-diagnostics "${@:2}")
+    fi
+    # A file rust-toolchain in the project decides by itself.
+    [[ -n $toolchain || -e $top/rust-toolchain || -e $top/rust-toolchain.toml ]] || toolchain=$version
+    local settings=()
+    while IFS= read -r a; do settings+=("$a=${!a}"); done < <(compgen -e | grep -E '^(RUSTFLAGS|RUSTDOCFLAGS|CARGO_INCREMENTAL|CARGO_BUILD_JOBS|CARGO_PROFILE_.*)$' || true)
+    [[ ! -t 2 ]] || settings+=(CARGO_TERM_COLOR=always)
+    if [[ ${RUSTFLAGS:-} == *target-cpu=native* ]] || grep -qs target-cpu=native "$top"/.cargo/config*; then
+        say "target-cpu=native means the processor of $host: the programs may fail here"
+    fi
+
+    # Its input stays open as long as this script lives. When it closes, also after a lost connection, cargo ends there.
+    mkfifo "$work/alive"
+    exec 8<>"$work/alive"
+    local code=0
+    if [[ -n $fetch ]]; then exec 7>"$work/messages"; else exec 7>&1; fi
+    # shellcheck disable=SC2016
+    there "$environment"'
+        cd "$1/source/$2" || exit 2
+        export CARGO_TARGET_DIR="$HOME/$1/target"
+        if [[ -n $3 ]] && command -v rustup >/dev/null && rustup run "$3" cargo -V >/dev/null 2>&1; then export RUSTUP_TOOLCHAIN=$3
+        elif [[ -n $3 && $(cargo -V 2>/dev/null) != "cargo $3 "* ]]; then
+            echo "remote-cargo: Rust $3 is not there, but $(cargo -V 2>/dev/null || echo "no cargo at all")" >&2
+        fi
+        n=$4; shift 4
+        for ((; n > 0; n--)); do export "$1"; shift; done
+        exec 3<&0
+        setsid nice -n 10 cargo "$@" </dev/null & cargo=$!
+        (while read -r _; do :; done; kill -- "-$cargo") <&3 >/dev/null 2>&1 & watcher=$!
+        wait "$cargo"; code=$?
+        kill "$watcher" 2>/dev/null
+        exit "$code"' "$folder" "$here" "$toolchain" "${#settings[@]}" "${settings[@]}" "${words[@]}" <&8 >&7 &
+    # Bash acts on a signal during `wait`, but not while it runs a program in the foreground.
+    wait $! || code=$?
+    [[ $code != 255 ]] || say "the connection to $host failed"
+    ((code == 0)) || return "$code"
+    [[ -z $fetch ]] || fetch_programs "$machine"
+}
+
+fetch_programs() {
+    local target
+    target=$(cargo metadata --format-version 1 --no-deps --offline | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+    target=$target/remote/${host##*@}
+    # Programs, examples and C libraries, but nothing that only cargo needs.
+    python3 -I - "$work/messages" "$folder/target/" >"$work/made" <<'END'
+import json, sys
+kinds = {"bin", "example", "cdylib", "staticlib"}
+for line in open(sys.argv[1]):
+    if not line.startswith("{"):
+        continue
+    m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and kinds & set(m["target"]["kind"]):
+        for f in m["filenames"]:
+            inside = f.partition(sys.argv[2])[2]
+            if inside and ".." not in inside.split("/") and not f.endswith((".rlib", ".rmeta", ".d")):
+                sys.stdout.write(inside + "\0")
+END
+    [[ -s $work/made ]] || { say "nothing to copy back"; return; }
+    mkdir -p "$target"
+    rsync -pc --from0 --files-from="$work/made" -e "$(printf '%q ' "${quiet[@]}")" "$host:$folder/target/" "$target/"
+    local f
+    while IFS= read -rd '' f; do
+        echo "$target/$f"
+        [[ $1 == "$(uname -m)" ]] || continue
+        # A newer Ubuntu there may have a newer C library.
+        ! ldd "$target/$f" 2>&1 | grep -E "not found" >&2 || say "$f does not run here: a library is missing or too old"
+    done <"$work/made"
+    [[ $1 == "$(uname -m)" ]] || say "built for $1, not for $(uname -m)"
+}
+
+case $action in
+    setup) setup ;;
+    status) need_connection; status ;;
+    clean) find_project; need_connection; there 'rm -rf -- "$1"' "$folder"; say "deleted $folder on $host" ;;
+    cargo) run_cargo "$@" ;;
+esac
