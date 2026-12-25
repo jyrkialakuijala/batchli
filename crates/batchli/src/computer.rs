@@ -73,7 +73,7 @@ fn busy(stat: &str) -> Option<f64> {
 }
 
 /// From a file in /proc/pressure. `kind` is `some` or `full`.
-fn stalled(text: &str, kind: &str) -> Option<f64> {
+pub fn stalled(text: &str, kind: &str) -> Option<f64> {
     let line = text.lines().find(|l| l.starts_with(kind))?;
     line.rsplit_once("total=")?.1.trim().parse::<f64>().ok().map(|us| us * 1e-6)
 }

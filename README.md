@@ -4,7 +4,7 @@ Batchli will run the computations of people and AI agents on one Linux workstati
 letting them take the workstation down.
 
 > **Status: early code, in first real use.** The first version of the service and its commands passes its unit tests and
-> has run thousands of tiny jobs, but few real experiments yet. Helpers do not exist yet. A
+> has run about a hundred real experiments. Helpers do not exist yet. A
 > page in the browser and `batchli-top` in a terminal show allocations and progress, without planned work. Protection with stock systemd settings and two small scripts is in [baseline/](baseline/README.md).
 
 The name means a small batch processing system: *-li* is a Swiss German diminutive.
@@ -20,7 +20,7 @@ batchli run --name generate ./generate --seed {} :::: items.txt
 Batchli runs as many items at once as the computers can carry, and collects the results in one table. The program needs
 no library, and still runs by hand.
 
-- **The computer survives.** Every job has a memory cap enforced by the kernel, and all caps together fit in memory.
+- **The computer survives.** Every job has a memory cap enforced by the kernel, and so have all jobs together.
 - **The newest question comes first.** Old experiments fade when a better idea arrives.
 - **The most precious project gets most of the machine.** Small jobs of others fill the gaps.
 - **Helpers first.** Work that fits on another computer goes there, so that the workstation stays free.
@@ -37,6 +37,53 @@ batchli rerun generate --program target/release/generate          # compare a ne
 batchli stop generate --reason "no longer relevant"               # stop, and keep the results
 batchli resume generate                                           # continue after all
 ```
+
+## An example day's workload
+
+This is what one workstation really ran in 15 hours of 25 December 2026. It has 32 threads and 121 GiB of memory, of which
+jobs may use 29 threads and 80 GiB. Nine AI agents worked on three projects and submitted 108
+experiments. In 95 of them jobs had ended by then, 1754 in all, which took 165 hours of processor time:
+
+| Kind of experiment | Experiments | Jobs | Typical job | Memory of a job | Processor time |
+|---|---:|---:|---|---|---:|
+| Quick sweeps, such as one test for each input | 29 | 1129 | 22 s | 0.06 GiB, at most 2.8 | 5 % |
+| Sweeps of minutes, such as comparing parameters | 27 | 301 | 195 s | 0.6 GiB, at most 2.2 | 15 % |
+| Long sweeps, such as simulations and calibrations | 25 | 310 | 1000 s | 1.1 GiB, at most 6.5 | 57 % |
+| Large single jobs, such as running a big model | 8 | 8 | 54 s to 3 hours | 16 to 51 GiB, 8 to 16 threads | 24 % |
+| Other single commands | 6 | 6 | 186 s | at most 1.2 GiB | 0.2 % |
+
+The typical job is the median. The examples show what such work can be, not what each experiment did. Work came in waves,
+and a few large jobs filled the afternoon:
+
+```
+Hour    New   Jobs   Threads busy, of 29
+03       14      6   █████                 5
+04        6      7   ███████               7
+05–07     0      0                         0
+08        4      6   █████                 5
+09       13     16   ████████████████      16
+10       18     17   ████████████████      16
+11       10     15   ██████████████        14
+12       15     21   ███████████████████   19
+13        3      8   ████████              8
+14       13      8   █████████████████     17
+15        4      7   ███████████████████   19
+16        3     12   █████████████████████ 21
+17        5      8   ████████████████      16
+```
+
+"New" counts the submitted experiments, and "Jobs" the mean number of jobs at once. Jobs that still ran at the end are
+not counted, so the last hours were busier than shown.
+
+- **Most work started at once.** Of the 78 experiments that did not wait for another one on purpose, 55 started within 2 s.
+  One in ten waited longer than 265 s, and the longest wait was 1751 s, of a job that asked for 40 GiB.
+- **Caps ended 36 jobs.** 35 of these items finished later, with a larger cap. The lost attempts had run for 6.5 hours
+  together, the largest loss of the day.
+- **Another 75 jobs failed by themselves,** and people or agents stopped 14.
+- **Memory was granted but not used.** This is why jobs may now start tentatively. In 40 replays of the first 13.5 hours,
+  the median of the mean wait for the first start fell from 102 s to 22 s.
+
+A day like this can be replayed under other rules, see [Statistics](#statistics-for-making-it-better).
 
 ## Install
 
@@ -85,12 +132,14 @@ A shortage of memory should end jobs, not the queue:
 - **Every job has its own cap, and no swap.** The kernel ends only the job that exceeds its cap. If the job may be
   restarted, it returns to the queue with a larger cap.
 - **Unused memory is lent.** Most jobs need less than their cap, so further ones may start *tentatively* in what the others
-  do not use. When the others need it after all, the youngest tentative jobs end first, long before memory runs out.
+  do not use, and even use more than `pool_memory`, while `least_free_memory` (10 % of the computer) stays free. A thread
+  of its own watches this up to 200 times each second and ends the youngest tentative jobs first, long before memory runs out.
   They return to the queue and then wait for a place of their own. Only items that can be repeated and are not known to
   take more than an hour start this way. `tentative=0` in the settings turns it off.
-- **All jobs together have a cap** (`pool_memory`), and the service runs outside their group.
+- **All jobs together have a cap**, and the guaranteed ones fit in `pool_memory`. Only tentative jobs may exceed it, up to
+  what leaves `least_free_memory`. The kernel enforces this, and the service runs outside their group.
 - **The service watches the free memory.** No job starts unless `reserve_memory` stays free. Below 4 % of the
-  computer's memory (or half of `reserve_memory`, if that is less), it ends restartable jobs one at a time and puts them
+  computer's memory (or half of `least_free_memory`, if that is less), it ends restartable jobs one at a time and puts them
   back in the queue.
 - **If the kernel must choose, it takes jobs first.** Their `OOMScoreAdjust` is 500, or 1000 if they are tentative, and that of the service is 100, the
   lowest value possible without administrator rights. While no jobs run, a program outside Batchli with the value 0 is

@@ -2,6 +2,7 @@
 
 use crate::computer;
 use crate::files::at;
+use crate::guard::Guard;
 use crate::launcher::Systemd;
 use crate::log::{tell, Level};
 use crate::service::{error, Answer, Room, Service, Waiter};
@@ -148,11 +149,21 @@ fn run() -> Result<(), String> {
     // Logs and environments may contain private things.
     at(&root, fs::set_permissions(&root, fs::Permissions::from_mode(0o700)))?;
     let _lock = lock(&root)?;
-    let config = read_config()?;
+    let mut config = read_config()?;
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
     let slice = std::env::var("BATCHLI_SLICE").unwrap_or_else(|_| SLICE.into());
-    let launcher = Systemd::new(program.clone(), &slice);
-    launcher.cap_all(config.pool_memory)?;
+    let mut launcher = Systemd::new(program.clone(), &slice);
+    if config.tentative {
+        let path = wake::path(&root);
+        match Guard::new(config.least_free_memory, move || wake::wake(&path)) {
+            Ok(guard) => launcher.guard(guard),
+            Err(e) => {
+                tell(Level::Warning, &format!("{e}. No tentative jobs"));
+                config.tentative = false;
+            }
+        }
+    }
+    launcher.cap_all(config.most_together(computer::memory("MemTotal")?))?;
     let mut service = Service::open(&root, config, launcher, &computer::boot()?, program.parent().map(Path::to_path_buf))?;
 
     let version = env!("CARGO_PKG_VERSION");
