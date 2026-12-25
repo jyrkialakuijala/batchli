@@ -60,6 +60,8 @@ struct Jobs {
     granted: f64,
     unused: f64,
     unused_by: BTreeMap<String, f64>,
+    /// Tentative attempts and their seconds: finished, and ended because others needed the memory.
+    tentative: [(u32, f64); 2],
     /// Jobs that used more CPU time than they were granted.
     greedy: BTreeMap<String, f64>,
 }
@@ -77,7 +79,7 @@ fn jobs(events: &[Event], since: f64) -> Result<(State, Jobs), String> {
             Event::Ended(e) => {
                 let range = predicted.remove(&(e.run, e.item)).flatten();
                 let run = state.runs.get(&e.run).ok_or("the journal ends a run that it does not know")?;
-                let cap = run.attempt(e.item).map_or(0, |a| a.cap);
+                let (cap, tentative) = run.attempt(e.item).map_or((0, false), |a| (a.cap, a.tentative));
                 if e.time >= since {
                     *jobs.ends.entry(e.cause.to_string()).or_insert(0.0) += 1.0;
                     if e.cause == Cause::Ok {
@@ -94,6 +96,12 @@ fn jobs(events: &[Event], since: f64) -> Result<(State, Jobs), String> {
                             None => jobs.unpredicted += 1,
                         }
                     }
+                    if tentative && matches!(e.cause, Cause::Ok | Cause::NeedsRoom) {
+                        let t = &mut jobs.tentative[usize::from(e.cause == Cause::NeedsRoom)];
+                        *t = (t.0 + 1, t.1 + e.elapsed);
+                    }
+                    // Nothing of the pool was granted to a tentative job.
+                    let cap = if tentative { 0 } else { cap };
                     let unused = cap.saturating_sub(e.peak) as f64 * e.elapsed;
                     jobs.granted += cap as f64 * e.elapsed;
                     jobs.unused += unused;
@@ -163,6 +171,8 @@ pub fn summarize(events: &[Event], lines: &[(f64, Message)], since: f64, now: f6
     say("memory_granted_but_never_used", percent(jobs.unused, jobs.granted));
     let unused = jobs.unused;
     say("unused_memory_by", list(largest(&jobs.unused_by), &|v| percent(v, unused)));
+    let [done, gone] = jobs.tentative;
+    say("tentative_jobs", format!("{} finished ({:.0} s), {} ended for others ({:.0} s lost)", done.0, done.1, gone.0, gone.1));
     let n = jobs.errors.len();
     say("durations_predicted", format!("{n} of {} jobs of at least {LEAST_DURATION} s", n + jobs.unpredicted));
     if n > 0 {
@@ -283,7 +293,7 @@ mod tests {
             most: 1000,
             values: BTreeMap::new(),
         };
-        [Event::Started { run, item, attempt: 1, time: start, cap: 1000, boot: "b".into() }, Event::Ended(Box::new(end))]
+        [Event::Started { run, item, attempt: 1, time: start, cap: 1000, boot: "b".into(), tentative: false }, Event::Ended(Box::new(end))]
     }
     fn has(text: &str, line: &str) {
         assert!(text.lines().any(|l| l == line), "{line:?} is not in:\n{text}");
@@ -313,6 +323,7 @@ mod tests {
             "memory_granted_but_never_used=75.0%",
             "durations_predicted=1 of 2 jobs of at least 10 s",
             "durations_in_the_80%_range=100.0%",
+            "tentative_jobs=0 finished (0 s), 0 ended for others (0 s lost)",
             "threads_used_per_granted=my-project/sweep1:4.0",
             "time_with_statistics=10.0%",
             "waited_for=cpus:75.0% own_limit:25.0%",

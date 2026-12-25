@@ -4,6 +4,7 @@
 use batchli::{journal, log, server, statistics};
 use batchli_core::event::{Ended, Event};
 use batchli_core::outcome::Cause;
+use batchli_core::random::Random;
 use batchli_core::schedule::{Config, Measured, Scheduler};
 use batchli_core::state::State;
 use std::collections::{BTreeMap, HashMap};
@@ -15,6 +16,8 @@ const ROUND: f64 = 10.0;
 const OUTSIDE: f64 = 20.0 * 1073741824.0;
 /// When a job that needs more than its cap reaches it, as a part of its duration.
 const REACHES_CAP: f64 = 0.5;
+/// Seconds by which submissions are shifted at most.
+const SHIFT: f64 = 60.0;
 
 /// What an item needs, whatever the scheduler does.
 #[derive(Clone, Debug)]
@@ -71,6 +74,9 @@ pub struct Result {
     pub wait: BTreeMap<u64, f64>,
     pub capped: u32,
     pub relieved: u32,
+    pub tentative: u32,
+    /// Seconds of attempts that did not count, without those that somebody stopped.
+    pub lost: f64,
 }
 
 /// When runs ended and started. Runs that somebody stopped, or that wait for others, say little about the scheduler.
@@ -85,19 +91,23 @@ fn measure(state: &State, first: &HashMap<u64, f64>) -> Result {
 
 fn recorded(events: &[Event]) -> std::result::Result<Result, String> {
     let (mut state, mut first) = (State::default(), HashMap::new());
-    let (mut capped, mut relieved) = (0, 0);
+    let (mut capped, mut relieved, mut tentative, mut lost) = (0, 0, 0, 0.0);
     for event in events {
         state.apply(event)?;
         match event {
-            Event::Started { run, time, .. } => drop(first.entry(*run).or_insert(*time)),
+            Event::Started { run, time, tentative: t, .. } => {
+                first.entry(*run).or_insert(*time);
+                tentative += u32::from(*t);
+            }
             Event::Ended(e) => {
                 capped += u32::from(e.cause == Cause::MemoryCap);
                 relieved += u32::from(e.cause == Cause::NeedsRoom);
+                lost += if matches!(e.cause, Cause::MemoryCap | Cause::NeedsRoom) { e.elapsed } else { 0.0 };
             }
             _ => {}
         }
     }
-    Ok(Result { capped, relieved, ..measure(&state, &first) })
+    Ok(Result { capped, relieved, tentative, lost, ..measure(&state, &first) })
 }
 
 pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: f64) -> std::result::Result<Result, String> {
@@ -122,7 +132,7 @@ pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: 
     let (mut state, mut scheduler, mut first) = (State::default(), Scheduler::default(), HashMap::new());
     // By run and item: the end, its cause, and the memory in use.
     let mut running: BTreeMap<(u64, u32), (f64, Cause, u64)> = BTreeMap::new();
-    let (mut capped, mut relieved) = (0, 0);
+    let (mut capped, mut relieved, mut tentative, mut lost) = (0, 0, 0, 0.0);
     let Some(mut now) = requests.peek().map(|e| time_of(e)) else { return Ok(Result::default()) };
     loop {
         while let Some(event) = requests.next_if(|e| time_of(e) <= now) {
@@ -138,6 +148,9 @@ pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: 
             disk_free: u64::MAX,
             used: running.iter().map(|(k, j)| (*k, j.2)).collect(),
         };
+        for victim in scheduler.retreat(&state, config, &memory(&running), &|_, _| false, now) {
+            running.entry(victim).and_modify(|job| (job.0, job.1) = (now, Cause::NeedsRoom));
+        }
         if let Some(victim) = scheduler.relieve(&state, config, &memory(&running), now) {
             running.entry(victim).and_modify(|job| (job.0, job.1) = (now, Cause::NeedsRoom));
         }
@@ -149,6 +162,7 @@ pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: 
             let elapsed = now - attempt.started;
             capped += u32::from(cause == Cause::MemoryCap);
             relieved += u32::from(cause == Cause::NeedsRoom);
+            lost += if matches!(cause, Cause::MemoryCap | Cause::NeedsRoom) { elapsed } else { 0.0 };
             let end = Ended {
                 run: key.0,
                 item: key.1,
@@ -169,10 +183,12 @@ pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: 
         let decision = scheduler.decide(&state, config, &memory(&running), now);
         for s in &decision.start {
             let attempt = state.runs[&s.run].entries[s.item as usize].attempts + 1;
-            state.apply(&Event::Started { run: s.run, item: s.item, attempt, time: now, cap: s.cap, boot: String::new() })?;
+            state.apply(&Event::Started { run: s.run, item: s.item, attempt, time: now, cap: s.cap, boot: String::new(), tentative: s.tentative })?;
+            tentative += u32::from(s.tentative);
             first.entry(s.run).or_insert(now);
             let n = need((s.run, s.item));
-            let job = if n.memory > s.cap { (now + REACHES_CAP * n.duration, Cause::MemoryCap, s.cap) } else { (now + n.duration, n.cause, n.memory) };
+            let cause = if s.tentative { Cause::NeedsRoom } else { Cause::MemoryCap };
+            let job = if n.memory > s.cap { (now + REACHES_CAP * n.duration, cause, s.cap) } else { (now + n.duration, n.cause, n.memory) };
             running.insert((s.run, s.item), job);
         }
         let request = requests.peek().map(|e| time_of(e));
@@ -183,7 +199,62 @@ pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: 
             None => break,
         }
     }
-    Ok(Result { capped, relieved, ..measure(&state, &first) })
+    Ok(Result { capped, relieved, tentative, lost, ..measure(&state, &first) })
+}
+
+/// The same submissions, each up to `most` seconds later. One recorded day is one sample: small shifts can make a large
+/// job just miss its turn, so that a single comparison says little.
+fn shifted(events: &[Event], most: f64, random: &mut Random) -> Vec<Event> {
+    let mut later = HashMap::new();
+    let mut all = events.to_vec();
+    for e in &mut all {
+        let by = *later.entry(e.run()).or_insert_with(|| most * random.uniform());
+        match e {
+            Event::Submitted(s) => s.time += by,
+            Event::Ended(_) | Event::Started { .. } => {}
+            Event::Extended { time, .. }
+            | Event::Held { time, .. }
+            | Event::Resumed { time, .. }
+            | Event::Retried { time, .. }
+            | Event::Promoted { time, .. }
+            | Event::Updated { time, .. } => *time += by,
+        }
+    }
+    // The numbers of runs must stay in order.
+    let mut latest = 0.0f64;
+    for e in &mut all {
+        if let Event::Submitted(s) = e {
+            latest = latest.max(s.time);
+            s.time = latest;
+        }
+    }
+    all
+}
+
+/// Shifted replays with and without tentative starts, compared in pairs.
+fn compare(events: &[Event], outside: &[(f64, f64)], config: &Config, total: f64, seeds: u64) -> std::result::Result<(), String> {
+    let off = Config { tentative: false, ..config.clone() };
+    let mean = |m: &BTreeMap<u64, f64>| m.values().sum::<f64>() / m.len().max(1) as f64;
+    let most = |m: &BTreeMap<u64, f64>| m.values().copied().fold(0.0, f64::max);
+    let mut rows: Vec<[[f64; 2]; 6]> = Vec::new();
+    for seed in 1..=seeds {
+        let events = shifted(events, SHIFT, &mut Random::new(seed));
+        let (a, b) = (replay(&events, outside, &off, total)?, replay(&events, outside, config, total)?);
+        let of = |r: &Result| {
+            let turnaround: Vec<f64> = r.turnaround.values().copied().collect();
+            [mean(&r.wait), most(&r.wait), quantile(&turnaround, 0.5), mean(&r.turnaround), r.lost, f64::from(r.tentative)]
+        };
+        let (a, b) = (of(&a), of(&b));
+        rows.push(std::array::from_fn(|i| [a[i], b[i]]));
+    }
+    println!("\n{seeds} replays, submissions shifted by up to {SHIFT} s. Medians, and in how many tentative starts gave less:\n");
+    println!("{:<34}{:>10}{:>10}{:>12}", "", "without", "with", "less in");
+    let names = ["mean wait for the first start, s", "longest wait, s", "median turnaround, s", "mean turnaround, s", "work lost, s", "tentative starts"];
+    for (i, name) in names.iter().enumerate() {
+        let side = |k: usize| quantile(&rows.iter().map(|r| r[i][k]).collect::<Vec<_>>(), 0.5);
+        println!("{name:<34}{:>10.0}{:>10.0}{:>12}", side(0), side(1), rows.iter().filter(|r| r[i][1] < r[i][0]).count());
+    }
+    Ok(())
 }
 
 fn quantile(values: &[f64], q: f64) -> f64 {
@@ -192,10 +263,11 @@ fn quantile(values: &[f64], q: f64) -> f64 {
     v.get((v.len().max(1) - 1).min(((v.len().max(1) - 1) as f64 * q).round() as usize)).copied().unwrap_or(f64::NAN)
 }
 
-pub fn main(path: &Path, patience: Option<f64>) -> std::result::Result<(), String> {
+pub fn main(path: &Path, patience: Option<f64>, tentative: bool, seeds: u64) -> std::result::Result<(), String> {
     let events = journal::read(path)?;
     let mut config = server::read_config()?;
     config.patience = patience.unwrap_or(config.patience);
+    config.tentative &= tentative;
     let outside = outside(path);
     let total = batchli::computer::memory("MemTotal")? as f64;
     let (old, new) = (recorded(&events)?, replay(&events, &outside, &config, total)?);
@@ -213,7 +285,9 @@ pub fn main(path: &Path, patience: Option<f64>) -> std::result::Result<(), Strin
     }
     println!("{:<32}{:>12}{:>12}", "ended at the cap", old.capped, new.capped);
     println!("{:<32}{:>12}{:>12}", "ended to free memory", old.relieved, new.relieved);
-    Ok(())
+    println!("{:<32}{:>12}{:>12}", "started tentatively", old.tentative, new.tentative);
+    println!("{:<32}{:>12.0}{:>12.0}", "work lost to both, s", old.lost, new.lost);
+    if tentative { compare(&events, &outside, &config, total, seeds) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -257,7 +331,7 @@ mod tests {
             most: cap,
             values: BTreeMap::new(),
         };
-        [Event::Started { run, item: 0, attempt: 1, time: start, cap, boot: "b".into() }, Event::Ended(Box::new(end))]
+        [Event::Started { run, item: 0, attempt: 1, time: start, cap, boot: "b".into(), tentative: false }, Event::Ended(Box::new(end))]
     }
     const G: u64 = 1 << 30;
 
@@ -291,6 +365,14 @@ mod tests {
         let outside = [(0.0, 75e9), (60.0, 0.0)];
         let new = replay(&events, &outside, &config, (100 * G) as f64).unwrap();
         assert_eq!(new.wait[&1], 60.0);
+    }
+
+    #[test]
+    fn shifted_submissions_keep_their_order() {
+        let events: Vec<Event> = (1..=50).map(|i| submitted(i, i as f64, None)).collect();
+        let new = shifted(&events, 60.0, &mut Random::new(1));
+        let times: Vec<f64> = new.iter().map(|e| if let Event::Submitted(s) = e { s.time } else { 0.0 }).collect();
+        assert!(times.is_sorted() && times.iter().zip(1..).all(|(t, i)| *t >= f64::from(i) && *t < 111.0));
     }
 
     #[test]

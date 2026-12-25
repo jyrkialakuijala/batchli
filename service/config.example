@@ -12,3 +12,5 @@
 # keep_logs=30d          # stdout and stderr of items; outputs of finished items stay until: batchli delete NAME
 # first_memory=8G        # cap of a program that has never run
 # other_job_memory=40G   # the largest job of projects without a share of their own
+# Whether further jobs may start in memory that others were granted but do not use. They end first when it is needed.
+# tentative=1

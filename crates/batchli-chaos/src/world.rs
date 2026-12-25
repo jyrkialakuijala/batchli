@@ -55,6 +55,7 @@ pub struct Settings {
     pub night_watch: bool,
     /// Another value for the setting `patience` of Batchli, in seconds.
     pub patience: Option<f64>,
+    pub tentative: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,6 +77,9 @@ pub struct Outcome {
     /// Jobs that Batchli ended at their cap, or to free memory.
     pub capped: u32,
     pub relieved: u32,
+    /// Jobs of Batchli that started in memory granted to others, and other ones that the kernel ended for a full pool.
+    pub tentative: u32,
+    pub innocent: u32,
     /// Seconds from submission to the end. For unfinished experiments, the time until the end of the simulation.
     pub turnaround: Vec<f64>,
 }
@@ -85,7 +89,7 @@ enum Kind {
     Quick,
     /// Started by the agent itself.
     Direct { experiment: usize, item: usize },
-    Queued { experiment: usize, run: u64, item: u32, attempt: u32, cap: f64 },
+    Queued { experiment: usize, run: u64, item: u32, attempt: u32, cap: f64, tentative: bool },
 }
 
 struct Job {
@@ -171,6 +175,7 @@ impl World {
         let c = &settings.computer;
         let mut config = Config::for_computer(c.memory as u64, c.threads, 0);
         config.patience = settings.patience.unwrap_or(config.patience);
+        config.tentative = settings.tentative;
         World {
             activity: Activity::new(seed, settings.days * DAY),
             people,
@@ -205,6 +210,7 @@ impl World {
                 self.down_until = None;
             }
             self.work();
+            self.full_pool();
             self.exhaustion();
             if self.down_until.is_none() {
                 self.agents();
@@ -281,7 +287,9 @@ impl World {
                 }
                 self.close(experiment);
             }
-            Kind::Queued { experiment, run, item, attempt, cap } => {
+            Kind::Queued { experiment, run, item, attempt, cap, tentative } => {
+                // As in the service: a tentative job at its cap is tried again with a place of its own.
+                let cause = if tentative && cause == Cause::MemoryCap { Cause::NeedsRoom } else { cause };
                 self.outcome.capped += u32::from(cause == Cause::MemoryCap);
                 self.outcome.relieved += u32::from(cause == Cause::NeedsRoom);
                 let most = self.queue.config.most(&self.queue.state.runs[&run].project);
@@ -333,6 +341,19 @@ impl World {
             p.waits = false;
             let thought = p.next.as_ref().map_or(0.0, |e| e.thought);
             p.think_until = self.now + thought / (self.settings.load * self.activity.at(self.now));
+        }
+    }
+
+    /// The cap of all jobs of Batchli together. The kernel ends the job with the highest score.
+    fn full_pool(&mut self) {
+        let pool = self.queue.config.pool_memory as f64;
+        let queued = |j: &Job| matches!(j.kind, Kind::Queued { .. });
+        while self.jobs.iter().filter(|j| queued(j)).map(|j| j.memory).sum::<f64>() > pool {
+            let score = |j: &Job| j.memory / pool + if matches!(j.kind, Kind::Queued { tentative: true, .. }) { 1.0 } else { 0.5 };
+            let chosen = (0..self.jobs.len()).filter(|&i| queued(&self.jobs[i])).max_by(|&a, &b| score(&self.jobs[a]).total_cmp(&score(&self.jobs[b])));
+            let Some(i) = chosen else { return };
+            self.outcome.innocent += u32::from(matches!(self.jobs[i].kind, Kind::Queued { tentative: false, .. }));
+            self.end(i, Cause::MemoryCap);
         }
     }
 
@@ -500,12 +521,30 @@ impl World {
         }
     }
 
+    fn measured(&self) -> Measured {
+        let used = self.jobs.iter().filter_map(|j| match j.kind {
+            Kind::Queued { run, item, .. } => Some(((run, item), j.memory as u64)),
+            _ => None,
+        });
+        Measured { memory_available: self.available() as u64, disk_free: u64::MAX, used: used.collect() }
+    }
+
     /// One round of the service: protect the computer, then start what fits.
     fn serve(&mut self) {
         if self.queue.state.active().next().is_none() {
             return;
         }
-        let mut measured = Measured { memory_available: self.available() as u64, disk_free: u64::MAX, ..Measured::default() };
+        let mut measured = self.measured();
+        let gone = self.queue.scheduler.retreat(&self.queue.state, &self.queue.config, &measured, &|_, _| false, self.now);
+        for key in &gone {
+            let found = self.jobs.iter().position(|j| matches!(j.kind, Kind::Queued { run, item, .. } if (run, item) == *key));
+            if let Some(i) = found {
+                self.end(i, Cause::NeedsRoom);
+            }
+        }
+        if !gone.is_empty() {
+            measured = self.measured();
+        }
         let q = &mut self.queue;
         if let Some(victim) = q.scheduler.relieve(&q.state, &q.config, &measured, self.now) {
             let found = self.jobs.iter().position(|j| matches!(j.kind, Kind::Queued { run, item, .. } if (run, item) == victim));
@@ -518,21 +557,17 @@ impl World {
             return;
         }
         (q.changed, q.asked) = (false, self.now);
-        for j in &self.jobs {
-            if let Kind::Queued { run, item, .. } = j.kind {
-                measured.used.insert((run, item), j.memory as u64);
-            }
-        }
         for s in q.scheduler.decide(&q.state, &q.config, &measured, self.now).start {
             let run = &q.state.runs[&s.run];
             let attempt = run.entries[s.item as usize].attempts + 1;
             let experiment: usize = run.secrets[0].parse().expect("the number of an experiment");
-            let start = Event::Started { run: s.run, item: s.item, attempt, time: self.now, cap: s.cap, boot: String::new() };
+            let start = Event::Started { run: s.run, item: s.item, attempt, time: self.now, cap: s.cap, boot: String::new(), tentative: s.tentative };
+            self.outcome.tentative += u32::from(s.tentative);
             q.state.apply(&start).expect("a start that the scheduler chose");
             q.changed = true;
             let a = &self.experiments[&experiment];
             self.jobs.push(Job {
-                kind: Kind::Queued { experiment, run: s.run, item: s.item, attempt, cap: s.cap as f64 },
+                kind: Kind::Queued { experiment, run: s.run, item: s.item, attempt, cap: s.cap as f64, tentative: s.tentative },
                 agent: a.agent,
                 task: a.spec.items[s.item as usize],
                 started: self.now,
@@ -549,7 +584,7 @@ mod tests {
 
     fn settings(days: f64) -> Settings {
         let computer = Computer { memory: 128.0 * GIB, swap: 8.0 * GIB, threads: 32 };
-        Settings { computer, days, load: 1.0, agents: Some(12), session_crash: 1.0, night_watch: false, patience: None }
+        Settings { computer, days, load: 1.0, agents: Some(12), session_crash: 1.0, night_watch: false, patience: None, tentative: true }
     }
     const WITH: Scenario = Scenario { batchli: true, bypass: 0.0, careless: 0.0 };
     const CARELESS: Scenario = Scenario { batchli: false, bypass: 0.0, careless: 1.0 };
@@ -602,7 +637,7 @@ mod tests {
                     w.agents();
                     w.launch();
                     w.serve();
-                    let caps: f64 = w.jobs.iter().map(|j| if let Kind::Queued { cap, .. } = j.kind { cap } else { 0.0 }).sum();
+                    let caps: f64 = w.jobs.iter().map(|j| if let Kind::Queued { cap, tentative: false, .. } = j.kind { cap } else { 0.0 }).sum();
                     assert!(caps <= w.queue.config.pool_memory as f64);
                 }
                 let open: usize = w.people.iter().map(|p| p.open.len()).sum();

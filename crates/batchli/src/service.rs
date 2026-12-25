@@ -246,6 +246,7 @@ impl<L: Launcher> Service<L> {
         self.end_held_runs(now);
         self.end_long_logs(now);
         self.relieve_disk(room, now);
+        self.retreat(room, now);
         self.relieve_memory(room, now);
         secrets::clean(&self.root, |id| self.state.runs.get(&id).is_some_and(|r| !r.secrets.is_empty() && r.unfinished()));
         if room.disk_free >= self.config.reserve_disk {
@@ -263,13 +264,14 @@ impl<L: Launcher> Service<L> {
         let mut events = Vec::new();
         for s in &decision.start {
             let attempt = self.state.runs[&s.run].entries[s.item as usize].attempts + 1;
-            events.push(Event::Started { run: s.run, item: s.item, attempt, time: now, cap: s.cap, boot: self.boot.clone() });
+            events.push(Event::Started { run: s.run, item: s.item, attempt, time: now, cap: s.cap, boot: self.boot.clone(), tentative: s.tentative });
         }
         self.record(&events)?;
         let (mut launches, mut failed) = (Vec::new(), Vec::new());
         for s in &decision.start {
             self.cleaned.remove(&s.run);
-            let line = self.about("start", (s.run, s.item)).with("cap", s.cap);
+            let mut line = self.about("start", (s.run, s.item)).with("cap", s.cap);
+            line.push_some("tentative", s.tentative.then_some(1));
             let line = line.with("memory_available", room.memory_available).with("disk_free", room.disk_free);
             self.note(s.run, Level::Info, &line, now);
             match self.prepare(s.run, s.item, s.cap) {
@@ -291,6 +293,7 @@ impl<L: Launcher> Service<L> {
             memory_available: room.memory_available,
             disk_free: room.disk_free,
             jobs: 0,
+            tentative: 0,
             memory_granted: 0,
             memory_used: self.used.values().map(|u| u.memory).sum(),
             cpus_granted: 0,
@@ -300,7 +303,8 @@ impl<L: Launcher> Service<L> {
         for run in self.state.active() {
             for attempt in run.running().filter_map(|i| run.attempt(i)) {
                 m.jobs += 1;
-                m.memory_granted += attempt.cap;
+                m.tentative += usize::from(attempt.tentative);
+                m.memory_granted += if attempt.tentative { 0 } else { attempt.cap };
                 m.cpus_granted += run.limits.cpus;
             }
         }
@@ -450,6 +454,26 @@ impl<L: Launcher> Service<L> {
         }
     }
 
+    /// End tentative jobs as soon as the others need the memory that was granted to them.
+    fn retreat(&mut self, room: Room, now: f64) {
+        let measured = self.measured(room);
+        let leaving: HashSet<Key> = self.unwritten.keys().chain(self.ending.keys()).copied().collect();
+        let ending = |run, item| leaving.contains(&(run, item));
+        for key in self.scheduler.retreat(&self.state, &self.config, &measured, &ending, now) {
+            let line = self
+                .about("end_tentative", key)
+                .with("used", self.used.get(&key).map_or(0, |u| u.memory))
+                .with("used_by_all", measured.used.values().sum::<u64>())
+                .with("memory_available", room.memory_available)
+                .with("rule", "the youngest tentative job, because others need the memory");
+            self.note(key.0, Level::Info, &line, now);
+            match self.unit_of(key).and_then(|u| self.launcher.kill(&u)) {
+                Ok(()) => drop(self.ending.insert(key, Cause::NeedsRoom)),
+                Err(e) => self.log.trouble(Level::Error, &e, now),
+            }
+        }
+    }
+
     fn relieve_memory(&mut self, room: Room, now: f64) {
         let measured = self.measured(room);
         if self.scheduler.relieve(&self.state, &self.config, &measured, now).is_none() || self.still_ending(Cause::NeedsRoom) {
@@ -595,6 +619,9 @@ impl<L: Launcher> Service<L> {
         let attempt = run.attempt(item).ok_or("not running")?;
         let record = end.record.clone().unwrap_or_default();
         let ours = self.ending.get(&(run.id, item)).copied().or(run.hold.as_ref().map(|_| Cause::OnRequest));
+        // The kernel was faster than this service, or the job reached its own cap. Its next attempt, which is not
+        // tentative, will show which: nothing is learned from this one.
+        let ours = ours.or((attempt.tentative && end.memory_kill).then_some(Cause::NeedsRoom));
         let mut cause = classify(&Evidence {
             exit: record.exit,
             memory_kill: end.memory_kill,
@@ -709,7 +736,7 @@ impl<L: Launcher> Service<L> {
     /// Write the files that a job needs.
     fn prepare(&self, run: u64, item: u32, cap: u64) -> Result<Launch, String> {
         let run = &self.state.runs[&run];
-        let attempt = run.attempt(item).ok_or("not started")?.number;
+        let (attempt, tentative) = run.attempt(item).map(|a| (a.number, a.tentative)).ok_or("not started")?;
         let folder = attempt_folder(&self.root, run, item, attempt);
         let state = item_folder(&self.root, run, item).join("state");
         let (output, temporary) = (folder.join("output.partial"), folder.join("tmp"));
@@ -743,7 +770,7 @@ impl<L: Launcher> Service<L> {
         let wake = Some(wake::path(&self.root));
         let order = Order { directory: run.directory.clone().into(), command, environment, secrets, wake };
         write_whole(&folder.join("order"), order.encode().as_bytes(), false)?;
-        Ok(Launch { unit: self.unit(run.id, item, attempt), folder, cap, timeout: run.limits.timeout })
+        Ok(Launch { unit: self.unit(run.id, item, attempt), folder, cap, timeout: run.limits.timeout, tentative })
     }
 
     fn not_started(&mut self, run: u64, item: u32, problem: &str, now: f64) -> Result<(), String> {
@@ -2021,6 +2048,51 @@ mod tests {
         assert_eq!(b.fake.0.borrow().stopped.len(), 1);
         b.tick();
         assert_eq!(b.fake.0.borrow().stopped.len(), 1, "told once");
+    }
+
+    #[test]
+    fn a_tentative_job_goes_when_its_memory_is_needed_and_runs_again() {
+        let mut b = Bench::new();
+        // Both programs become known: 3 items each, of 1 and of 20 GiB.
+        b.service.config.first_memory = 64 * G;
+        for (name, program, size) in [("small", "true", G), ("large", "false", 20 * G)] {
+            b.ask(run_with(name, "agent:1", &["1", "2", "3"], Limits { cpus: 1, ..Limits::default() }).with("arg", program));
+            let mut left = 3;
+            while left > 0 {
+                b.tick();
+                for l in b.running() {
+                    let record = Record { exit: Some(0), peak: size, ..Record::default() };
+                    b.end(&l, End { record: Some(record), ..End::default() });
+                    left -= 1;
+                }
+            }
+            b.tick();
+        }
+        // Two large jobs get 30 GiB each of the pool, and nothing else fits.
+        b.service.config.pool_memory = 61 * G;
+        b.ask(run_with("large2", "agent:1", &["4", "5"], Limits { cpus: 1, ..Limits::default() }).with("arg", "false"));
+        b.tick();
+        let guaranteed = b.running();
+        b.ask(run_with("small2", "agent:1", &["7"], Limits { cpus: 1, ..Limits::default() }).with("arg", "true"));
+        b.tick();
+        let tentative: Vec<Launch> = b.running().into_iter().filter(|l| l.tentative).collect();
+        assert_eq!((guaranteed.len(), tentative.len()), (2, 1), "{:?}", b.running());
+        let use_memory = |b: &Bench, l: &Launch, size: u64| {
+            b.fake.0.borrow_mut().memory.insert(l.unit.clone(), size);
+        };
+        use_memory(&b, &tentative[0], G);
+        guaranteed.iter().for_each(|l| use_memory(&b, l, l.cap - G));
+        (0..3).for_each(|_| b.tick());
+        assert_eq!(b.fake.0.borrow().killed, [tentative[0].unit.clone()], "once, and nothing else");
+        b.end(&tentative[0], End { memory_kill: true, ..End::default() });
+        b.tick();
+        assert!(b.journal().contains("cause=needs_room") && b.log().contains("end_tentative"));
+        guaranteed.iter().for_each(|l| b.exit(l, 0));
+        b.tick();
+        b.tick();
+        let again = b.running();
+        assert!(again.len() == 1 && !again[0].tentative && again[0].cap == tentative[0].cap, "{again:?}");
+        b.finish_all();
     }
 
     #[test]

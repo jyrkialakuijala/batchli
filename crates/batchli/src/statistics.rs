@@ -27,6 +27,8 @@ pub struct Moment<'a> {
     pub memory_available: u64,
     pub disk_free: u64,
     pub jobs: usize,
+    /// How many of them are tentative. Their caps are not in the next number.
+    pub tentative: usize,
     /// The caps of the running jobs together, and what they use.
     pub memory_granted: u64,
     pub memory_used: u64,
@@ -66,6 +68,7 @@ struct Sums {
     seconds: f64,
     memory_available: f64,
     jobs: f64,
+    tentative: f64,
     memory_granted: f64,
     memory_used: f64,
     cpus_granted: f64,
@@ -123,7 +126,8 @@ impl Statistics {
             .with("danger_memory", c.danger_memory)
             .with("first_memory", c.first_memory)
             .with("other_job_memory", c.other_job_memory)
-            .with("patience", c.patience);
+            .with("patience", c.patience)
+            .with("tentative", u8::from(c.tentative));
         let m = c.shares.iter().fold(m, |m, (folder, share)| m.with("share", format!("{share} {folder}")));
         self.log.add(Level::Info, &m, now);
     }
@@ -162,6 +166,7 @@ impl Statistics {
             s.seconds += step;
             s.memory_available += m.memory_available as f64 * step;
             s.jobs += m.jobs as f64 * step;
+            s.tentative += m.tentative as f64 * step;
             s.memory_granted += m.memory_granted as f64 * step;
             s.memory_used += m.memory_used as f64 * step;
             s.cpus_granted += f64::from(m.cpus_granted) * step;
@@ -186,6 +191,7 @@ impl Statistics {
             .with("memory_available_least", self.least_available)
             .with("disk_free", disk_free)
             .with("jobs", number(s.jobs))
+            .with("tentative", number(s.tentative))
             .with("memory_granted", mean(s.memory_granted))
             .with("memory_used", mean(s.memory_used))
             .with("cpus_granted", number(s.cpus_granted))
@@ -223,7 +229,7 @@ mod tests {
     }
     fn moment(waiting: &BTreeMap<u64, Reason>, jobs: usize) -> Moment<'_> {
         let (memory_granted, memory_used) = (100 * jobs as u64, 50 * jobs as u64);
-        Moment { memory_available: 1000, disk_free: 7, jobs, memory_granted, memory_used, cpus_granted: 2, cpu: 0.25, waiting }
+        Moment { memory_available: 1000, disk_free: 7, jobs, tentative: 0, memory_granted, memory_used, cpus_granted: 2, cpu: 0.25, waiting }
     }
 
     #[test]

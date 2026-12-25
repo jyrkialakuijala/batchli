@@ -19,6 +19,8 @@ pub struct Launch {
     pub folder: PathBuf,
     pub cap: u64,
     pub timeout: Option<f64>,
+    /// If the kernel must choose among the jobs, it takes this one.
+    pub tentative: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,9 +112,10 @@ impl Systemd {
         words.push(format!("--slice={}", self.slice));
         let mut set = |p: String| words.extend(["-p".to_string(), p]);
         set(format!("MemoryMax={}", launch.cap));
-        for p in ["MemorySwapMax=0", "OOMPolicy=kill", "OOMScoreAdjust=500", "TasksMax=4096", "KillMode=control-group"] {
+        for p in ["MemorySwapMax=0", "OOMPolicy=kill", "TasksMax=4096", "KillMode=control-group"] {
             set(p.into());
         }
+        set(format!("OOMScoreAdjust={}", if launch.tentative { 1000 } else { 500 }));
         // Without this, large runs would push older evidence out of the system journal. Memory kills are still told.
         set("LogLevelMax=notice".into());
         set(format!("TimeoutStopSec={GRACE}"));
@@ -196,13 +199,16 @@ mod tests {
     #[test]
     fn every_job_has_a_hard_cap_and_no_swap() {
         let systemd = Systemd::new("/x/batchlid".into(), "batchli.slice");
-        let mut launch = Launch { unit: "u.service".into(), folder: "/a b/$x".into(), cap: 123, timeout: None };
+        let mut launch = Launch { unit: "u.service".into(), folder: "/a b/$x".into(), cap: 123, timeout: None, tentative: false };
         let words = systemd.words(&launch);
         for p in ["MemoryMax=123", "MemorySwapMax=0", "OOMPolicy=kill", "LogLevelMax=notice", "--expand-environment=no", "--slice=batchli.slice"] {
             assert!(words.iter().any(|w| w == p), "{p}");
         }
         assert_eq!(words[words.len() - 4..], ["--", "/x/batchlid", "job", "/a b/$x"]);
         assert!(!words.iter().any(|w| w.starts_with("RuntimeMaxSec")));
+        assert!(words.contains(&"OOMScoreAdjust=500".to_string()));
+        launch.tentative = true;
+        assert!(systemd.words(&launch).contains(&"OOMScoreAdjust=1000".to_string()));
         launch.timeout = Some(1.5);
         assert!(systemd.words(&launch).contains(&"RuntimeMaxSec=1.500".to_string()));
     }

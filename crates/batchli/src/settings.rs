@@ -32,6 +32,7 @@ fn set(config: &mut Config, line: &str) -> Result<(), String> {
         "pool_memory" => config.pool_memory = parse_bytes(value)?,
         "pool_cpus" => config.pool_cpus = whole()?,
         "gpus" => config.gpus = whole()?,
+        "tentative" => config.tentative = whole()? != 0,
         "reserve_memory" => {
             config.reserve_memory = parse_bytes(value)?;
             config.danger_memory = config.danger_memory.min(config.reserve_memory / 2);
@@ -75,9 +76,10 @@ mod tests {
 
     #[test]
     fn settings_are_read() {
-        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\nreserve_disk=1G\nlog_limit=2M\nkeep_logs=2d\nkeep_failed_output=90";
+        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\ntentative=0\nreserve_disk=1G\nlog_limit=2M\nkeep_logs=2d\nkeep_failed_output=90";
         let c = read(text, base()).unwrap();
         assert_eq!((c.pool_memory, c.pool_cpus, c.gpus, c.reserve_disk), (50 << 30, 20, 0, 1 << 30));
+        assert!(base().tentative && !c.tentative);
         assert_eq!((c.danger_disk, c.log_limit), (1 << 28, 2 << 20));
         assert_eq!((c.keep_logs, c.keep_failed_output), (172_800.0, 90.0));
         assert_eq!(c.shares, [("/a/b".to_string(), 80.0), ("/c d".to_string(), 5.5)]);

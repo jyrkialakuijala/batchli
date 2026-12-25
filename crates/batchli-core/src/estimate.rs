@@ -3,6 +3,8 @@
 /// How much one new observation lets an old maximum fade.
 const FADE: f64 = 0.02;
 const FEW: u32 = 10;
+/// Observations after which the largest need says something about the next one.
+const SOME: u32 = 3;
 /// The prior for the spread of durations, on a logarithmic scale, and its weight in observations.
 const PRIOR_VARIANCE: f64 = 1.0;
 const PRIOR_WEIGHT: f64 = 2.0;
@@ -61,6 +63,11 @@ impl Estimate {
         self.memory as u64
     }
 
+    /// What the next attempt will probably need at most, once a few have shown it. The cap adds a margin to it.
+    pub fn expected(&self) -> Option<u64> {
+        (self.memory_count >= SOME).then(|| self.largest())
+    }
+
     /// The range that should contain 80 % of durations. Run times are heavy-tailed, so it is symmetric in the logarithm.
     pub fn duration(&self) -> Option<(f64, f64)> {
         if self.count == 0 {
@@ -110,6 +117,15 @@ mod tests {
         e.learn_memory(8 * G);
         e.learn_memory(G);
         assert!(e.largest() > 7 * G);
+    }
+
+    #[test]
+    fn a_need_is_expected_after_a_few_observations() {
+        let mut e = Estimate::default();
+        for i in 1..=4 {
+            e.learn_memory(G);
+            assert_eq!(e.expected(), (i >= 3).then_some(G));
+        }
     }
 
     #[test]

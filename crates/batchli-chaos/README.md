@@ -69,3 +69,6 @@ can be compared, the change described above gave:
 Most of the recorded time ran under the older rules. What the replay leaves out: agents that submit their next
 experiment sooner when the last one ends sooner, and that a job needs its memory only later than at its start. Memory
 used by other programs is taken from the statistics, and assumed to be 20 GiB where there are none, as in this table.
+
+One day is one sample, and a small shift can make a large job just miss its turn. Below the table of the day itself, the
+command therefore compares 20 (`--seeds`) replays with shifted submissions, with and without tentative starts.
