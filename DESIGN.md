@@ -583,6 +583,12 @@ may still show *where* it loses, and only the agent knows whether that matters.
 - **History belongs to** a program's name and its argument pattern (with `{}` in place). A new version starts from its
   predecessor's history with the margin raised to 1.5, until about 10 of its items have finished.
 - Prediction errors are pooled with a 3-norm, between the mean and the maximum.
+- **Statistics for the authors** are gathered in the file `statistics`, apart from the journal, because losing them does no
+  harm: the settings in force; once a minute the memory and threads granted, used and free, the pressure on processors,
+  memory and disk, and the seconds that each run waited for each reason; the mean and the peak memory of each job, and
+  when the peak came; and refused commands, which show what agents expect. `batchli statistics` summarizes them. It
+  makes the predictions anew from the journal, so a changed estimator can be judged on old data. A change of the scheduler
+  is tried on recorded jobs with `batchli-chaos --journal`.
 - Learning beyond simple averages runs as an ordinary low-priority job, never inside the service.
 
 ## 7. Programs and checkpoints
@@ -874,6 +880,10 @@ A programme guide from 1 day in the past to 3 days in the future.
 **Interventions:** stop, kill, move to top, run next, temporary share, and "give me my computer", which frees half the
 machine for an hour. None bypasses the memory caps. Each is previewed first: a list of the jobs that would be delayed,
 with their old and new expected finish, and their old places outlined on the timeline.
+
+**Run next** exists: `batchli promote NAME`, or `p` in `batchli-top`. The latest promotion goes first, before all shares and
+without patience, and what becomes free is kept for it as for a large job that has waited too long. It never exceeds
+the pool, and only people may use it, because agents would promote everything.
 
 **What-if:** shares and imaginary jobs can be changed in the page without touching the real queue.
 

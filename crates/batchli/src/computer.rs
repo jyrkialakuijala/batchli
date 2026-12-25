@@ -53,6 +53,44 @@ pub fn cpu_seconds(stat: &str) -> f64 {
     usage.unwrap_or(0.0) * 1e-6
 }
 
+/// Seconds since the computer started: CPU time that all programs used, and time in which work was held up by a shortage.
+/// Older kernels do not tell about shortages.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Load {
+    pub busy: Option<f64>,
+    /// At least one task waited for a CPU.
+    pub cpu: Option<f64>,
+    /// All tasks waited for memory, or for the disk.
+    pub memory: Option<f64>,
+    pub io: Option<f64>,
+}
+
+/// From the first line of /proc/stat, in units of the kernel's clock.
+fn busy(stat: &str) -> Option<f64> {
+    let numbers: Vec<f64> = stat.lines().next()?.strip_prefix("cpu ")?.split_whitespace().map_while(|w| w.parse().ok()).collect();
+    // user, nice, system, idle, iowait, irq, softirq, steal. Guests are already in the first two.
+    (numbers.len() >= 8).then(|| numbers[..3].iter().chain(&numbers[5..8]).sum())
+}
+
+/// From a file in /proc/pressure. `kind` is `some` or `full`.
+fn stalled(text: &str, kind: &str) -> Option<f64> {
+    let line = text.lines().find(|l| l.starts_with(kind))?;
+    line.rsplit_once("total=")?.1.trim().parse::<f64>().ok().map(|us| us * 1e-6)
+}
+
+pub fn load() -> Load {
+    // SAFETY: sysconf has no preconditions.
+    let clock = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let pressure = |name: &str, kind: &str| stalled(&read(&format!("/proc/pressure/{name}")), kind);
+    Load {
+        busy: busy(&read("/proc/stat")).map(|b| b / clock),
+        cpu: pressure("cpu", "some"),
+        memory: pressure("memory", "full"),
+        io: pressure("io", "full"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +117,15 @@ mod tests {
         let stat = "anon 100\nfile 5000\nkernel 30\nshmem 7\nslab_reclaimable 10\nanon_thp 999\n";
         assert_eq!(needed_memory(stat), 127);
         assert_eq!(needed_memory(""), 0);
+    }
+
+    #[test]
+    fn load_of_the_computer() {
+        assert_eq!(busy("cpu  1 2 4 1000 1000 8 16 32 64 64\ncpu0 1\n"), Some(63.0));
+        assert_eq!((busy(""), busy("cpu  1 2")), (None, None));
+        let text = "some avg10=1.0 avg60=1.0 avg300=1.4 total=2500000\nfull avg10=0.00 avg60=0.0 avg300=0.0 total=500000\n";
+        assert_eq!((stalled(text, "some"), stalled(text, "full"), stalled("", "full")), (Some(2.5), Some(0.5), None));
+        assert!(load().busy.unwrap() > 0.0);
     }
 
     #[test]

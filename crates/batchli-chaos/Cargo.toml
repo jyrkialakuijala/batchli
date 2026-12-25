@@ -6,4 +6,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+batchli = { path = "../batchli" }
 batchli-core = { path = "../batchli-core" }

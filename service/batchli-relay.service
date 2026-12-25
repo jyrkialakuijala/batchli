@@ -1,14 +1,11 @@
-# The page that shows the queue, on this computer only. Its address: batchli-relay link
+# The page that shows the queue, on this computer only. batchli-relay.socket starts it when the page is opened, and it ends
+# itself some minutes after the page is closed. Its address: batchli-relay link
 [Unit]
 Description=Page of Batchli
+Requires=batchli-relay.socket
 
 [Service]
 Type=exec
 ExecStart=%h/.local/share/batchli-relay/batchli-relay
-Restart=on-failure
-RestartSec=5
 Nice=10
 MemoryMax=512M
-
-[Install]
-WantedBy=default.target

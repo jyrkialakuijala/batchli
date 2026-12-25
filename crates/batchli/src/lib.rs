@@ -13,5 +13,7 @@ pub mod secrets;
 pub mod server;
 pub mod service;
 pub mod settings;
+pub mod statistics;
+pub mod summary;
 pub mod top;
 pub mod wake;

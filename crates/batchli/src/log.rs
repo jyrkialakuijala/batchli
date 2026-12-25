@@ -81,7 +81,11 @@ pub struct Log {
 
 impl Log {
     pub fn open(root: &Path) -> Log {
-        let mut log = Log { path: root.join("log"), file: None, length: 0, size: SIZE, told: HashMap::new() };
+        Log::named(root, "log")
+    }
+
+    pub fn named(root: &Path, name: &str) -> Log {
+        let mut log = Log { path: root.join(name), file: None, length: 0, size: SIZE, told: HashMap::new() };
         log.reopen();
         log
     }
@@ -166,6 +170,37 @@ impl Log {
     }
 }
 
+/// The time in seconds of what `utc` wrote.
+fn seconds(utc: &str) -> Option<f64> {
+    let (date, time) = utc.strip_suffix('Z')?.split_once('T')?;
+    let whole = |text: &str| text.parse::<i64>().ok();
+    let mut date = date.split('-').map(whole);
+    let (y, m, d) = (date.next()??, date.next()??, date.next()??);
+    let mut time = time.split(':').map(|t| t.parse::<f64>().ok());
+    let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
+    // The inverse of the above: years begin on 1 March.
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let day = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + d - 1 - 719_468;
+    Some(day as f64 * 86400.0 + hour * 3600.0 + minute * 60.0 + second)
+}
+
+/// All lines of a log with their times, oldest first. Lines that make no sense are left out.
+pub fn read(root: &Path, name: &str) -> Vec<(f64, Message)> {
+    let mut all = Vec::new();
+    for path in [root.join(name).with_extension("1"), root.join(name)] {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(time), Some(_), Some(rest)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            if let (Some(time), Ok(m)) = (seconds(time), Message::decode_line(rest)) {
+                all.push((time, m));
+            }
+        }
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +219,7 @@ mod tests {
             (4_102_444_799.5, "2099-12-31T23:59:59.500Z"),
         ] {
             assert_eq!(utc(t), text);
+            assert!((seconds(text).unwrap() - t).abs() < 1e-3, "{text}");
         }
     }
 
@@ -194,6 +230,19 @@ mod tests {
         Log::open(&f.0).add(Level::Error, &Message::new("x"), 1.0);
         let got = lines(&f, "log");
         assert_eq!(got, ["1970-01-01T00:00:00.000Z\tinfo\tstarted\titem=a\\tb\\nc", "1970-01-01T00:00:01.000Z\terror\tx"]);
+    }
+
+    #[test]
+    fn what_was_written_is_read_and_nonsense_is_left_out() {
+        let f = Folder::new();
+        let mut log = Log::named(&f.0, "x");
+        let m = Message::new("a").with("b", "c\td");
+        log.add(Level::Info, &m, 1.5);
+        std::fs::rename(f.0.join("x"), f.0.join("x.1")).unwrap();
+        Log::named(&f.0, "x").add(Level::Info, &m, 951_782_400.25);
+        let _ = OpenOptions::new().append(true).open(f.0.join("x")).unwrap().write_all(b"cut\n2026-13\tinfo\ta\n\xff\n2026-01-01T00");
+        assert_eq!(read(&f.0, "x"), [(1.5, m.clone()), (951_782_400.25, m)]);
+        assert_eq!(read(&f.0, "none"), []);
     }
 
     #[test]

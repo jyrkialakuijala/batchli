@@ -52,6 +52,35 @@ fn read_line(line: &str) -> Result<Event, String> {
     Event::decode(&Message::decode_line(text)?)
 }
 
+/// All events in these bytes, and how many bytes they take. Something wrong at the very end is left out.
+fn parse(bytes: &[u8], path: &Path) -> Result<(Vec<Event>, usize), String> {
+    let (mut events, mut good, mut number) = (Vec::new(), 0usize, 0usize);
+    while good < bytes.len() {
+        number += 1;
+        let end = bytes[good..].iter().position(|&b| b == b'\n').map(|i| good + i);
+        let event = match end {
+            None => Err("the line is not complete".to_string()),
+            Some(end) => std::str::from_utf8(&bytes[good..end]).map_err(|e| e.to_string()).and_then(read_line),
+        };
+        match (event, end) {
+            (Ok(event), Some(end)) => {
+                events.push(event);
+                good = end + 1;
+            }
+            (Err(e), Some(end)) if end + 1 < bytes.len() => {
+                return Err(format!("{} is damaged in line {number}: {e}", path.display()));
+            }
+            _ => break,
+        }
+    }
+    Ok((events, good))
+}
+
+/// The events so far, without changing anything. The service may write at the same time.
+pub fn read(path: &Path) -> Result<Vec<Event>, String> {
+    Ok(parse(&at(path, std::fs::read(path))?, path)?.0)
+}
+
 impl Journal {
     /// Read all events. A last line that was cut off by a power failure is removed: its event was never acted upon.
     /// Damage anywhere else is an error, because later events depend on it.
@@ -62,25 +91,7 @@ impl Journal {
         }
         let mut bytes = Vec::new();
         at(path, file.read_to_end(&mut bytes))?;
-        let (mut events, mut good, mut number) = (Vec::new(), 0usize, 0usize);
-        while good < bytes.len() {
-            number += 1;
-            let end = bytes[good..].iter().position(|&b| b == b'\n').map(|i| good + i);
-            let event = match end {
-                None => Err("the line is not complete".to_string()),
-                Some(end) => std::str::from_utf8(&bytes[good..end]).map_err(|e| e.to_string()).and_then(read_line),
-            };
-            match (event, end) {
-                (Ok(event), Some(end)) => {
-                    events.push(event);
-                    good = end + 1;
-                }
-                (Err(e), Some(end)) if end + 1 < bytes.len() => {
-                    return Err(format!("{} is damaged in line {number}: {e}", path.display()));
-                }
-                _ => break,
-            }
-        }
+        let (events, good) = parse(&bytes, path)?;
         let mut notice = None;
         if good < bytes.len() {
             // Usually a power failure during the last write. Kept, because it could also be a damaged disk.
@@ -181,9 +192,12 @@ mod tests {
         let ends: Vec<usize> = whole.iter().enumerate().filter(|(_, &b)| b == b'\n').map(|(i, _)| i + 1).collect();
         for cut in 0..=whole.len() {
             std::fs::write(&path, &whole[..cut]).unwrap();
+            let seen = read(&path).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), cut as u64, "reading changes nothing");
             let (mut j, got) = Journal::open(&path).unwrap();
             let complete = ends.iter().filter(|&&e| e <= cut).count();
             assert_eq!(got, events(3)[..complete], "cut at {cut}");
+            assert_eq!(seen, got);
             // The journal can be continued afterwards.
             j.append(&events(1)).unwrap();
             assert_eq!(Journal::open(&path).unwrap().1.len(), complete + 1);

@@ -11,6 +11,7 @@ use crate::launcher::{End, Launch, Launcher, Observation};
 use crate::log::{Level, Log};
 use crate::programs;
 use crate::secrets;
+use crate::statistics::{Moment, Profile, Statistics};
 use crate::wake;
 use batchli_core::digest;
 use batchli_core::event::{read_limits, read_template, Ended, Event, Submission, COLUMN};
@@ -32,6 +33,7 @@ struct Use {
     memory: u64,
     peak: u64,
     cpu: f64,
+    profile: Profile,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +73,9 @@ pub struct Service<L: Launcher> {
     used: HashMap<Key, Use>,
     waiting: BTreeMap<u64, Reason>,
     log: Log,
+    statistics: Statistics,
+    /// CPU time of jobs that is not in the statistics yet.
+    cpu: f64,
     /// Jobs that have ended, but whose end could not be written to the journal yet.
     unwritten: BTreeMap<Key, (Event, String, PathBuf)>,
     /// Requests to stop that could not be written yet. Nothing starts before they are.
@@ -104,6 +109,8 @@ const KEEP_OUTPUT_SHORT: f64 = 3600.0;
 const KEEP_LOGS_SHORT: f64 = 86400.0;
 /// Rounds after which a job that cannot be ended is reported.
 const DEAF: u32 = 20;
+/// A job that is older than this many seconds when it is seen first was started by an earlier service.
+const ADOPTED: f64 = 5.0;
 
 /// The bytes that a job has written as text. A file that does not exist is empty.
 fn log_size(folder: &Path) -> u64 {
@@ -162,6 +169,8 @@ impl<L: Launcher> Service<L> {
             used: HashMap::new(),
             waiting: BTreeMap::new(),
             log,
+            statistics: Statistics::open(root),
+            cpu: 0.0,
             unwritten: BTreeMap::new(),
             holds: Vec::new(),
             deaf: HashMap::new(),
@@ -186,6 +195,7 @@ impl<L: Launcher> Service<L> {
             .with("running_jobs", running)
             .with("storage", self.root.display());
         self.log.add(Level::Info, &m, now);
+        self.statistics.settings(version, &self.config, now);
         m
     }
 
@@ -249,6 +259,7 @@ impl<L: Launcher> Service<L> {
         let measured = self.measured(room);
         let decision = self.scheduler.decide(&self.state, &self.config, &measured, now);
         self.waiting = decision.waiting;
+        self.count(room, now);
         let mut events = Vec::new();
         for s in &decision.start {
             let attempt = self.state.runs[&s.run].entries[s.item as usize].attempts + 1;
@@ -272,6 +283,28 @@ impl<L: Launcher> Service<L> {
             failed.extend(keys.into_iter().zip(results).filter_map(|(k, r)| r.err().map(|e| (k, e))));
         }
         failed.iter().try_for_each(|((run, item), e)| self.not_started(*run, *item, e, now))
+    }
+
+    /// Add this moment to the statistics.
+    fn count(&mut self, room: Room, now: f64) {
+        let mut m = Moment {
+            memory_available: room.memory_available,
+            disk_free: room.disk_free,
+            jobs: 0,
+            memory_granted: 0,
+            memory_used: self.used.values().map(|u| u.memory).sum(),
+            cpus_granted: 0,
+            cpu: std::mem::take(&mut self.cpu),
+            waiting: &self.waiting,
+        };
+        for run in self.state.active() {
+            for attempt in run.running().filter_map(|i| run.attempt(i)) {
+                m.jobs += 1;
+                m.memory_granted += attempt.cap;
+                m.cpus_granted += run.limits.cpus;
+            }
+        }
+        self.statistics.moment(&m, now);
     }
 
     /// Delete old files (DESIGN.md, 2.6), but never the output of a finished item.
@@ -499,8 +532,13 @@ impl<L: Launcher> Service<L> {
             } else {
                 match self.launcher.observe(&unit, &folder) {
                     Observation::Running { memory, cpu } => {
-                        let u = self.used.entry(key).or_default();
-                        *u = Use { memory, peak: u.peak.max(memory), cpu: u.cpu.max(cpu) };
+                        let elapsed = now - attempt.started;
+                        // What a job used before this service saw it was used at another time.
+                        let first = Use { cpu: if elapsed > ADOPTED { cpu } else { 0.0 }, ..Use::default() };
+                        let u = self.used.entry(key).or_insert(first);
+                        self.cpu += (cpu - u.cpu).max(0.0);
+                        u.profile.add(memory, elapsed);
+                        *u = Use { memory, peak: u.peak.max(memory), cpu: u.cpu.max(cpu), ..*u };
                         continue;
                     }
                     Observation::Unknown(e) => {
@@ -527,9 +565,13 @@ impl<L: Launcher> Service<L> {
             self.ending.remove(&key);
             self.told.remove(&key);
             self.deaf.remove(&key);
-            self.used.remove(&key);
+            let used = self.used.remove(&key);
             self.trash |= clean::discard(&self.root, &folder.join("tmp"));
             if let Event::Ended(e) = event {
+                if let Some(used) = used {
+                    self.cpu += (e.cpu - used.cpu).max(0.0);
+                    self.statistics.job(key, e.attempt, &used.profile, now);
+                }
                 if e.cause == Cause::Ok {
                     // Checkpoints are of no use to a finished item.
                     self.trash |= clean::discard(&self.root, &folder.with_file_name("state"));
@@ -732,8 +774,17 @@ impl<L: Launcher> Service<L> {
     // Requests.
 
     pub fn handle(&mut self, m: &Message, now: f64) -> Answer {
+        if m.verb == "mistake" {
+            // The client refused it. Only the statistics want to know.
+            self.statistics.mistake(m.get("submitter"), None, m.get("problem").unwrap_or(""), now);
+            return Answer::Now(Message::new("noted"));
+        }
         let answer = self.answer(m, now);
-        if ["run", "rerun", "update", "retry", "stop", "resume", "kill", "delete"].contains(&m.verb.as_str()) {
+        match &answer {
+            Ok(_) => self.statistics.request(&m.verb),
+            Err(e) => self.statistics.mistake(m.get("submitter"), Some(&m.verb), e.get("problem").unwrap_or(""), now),
+        }
+        if ["run", "rerun", "update", "retry", "stop", "resume", "kill", "promote", "delete"].contains(&m.verb.as_str()) {
             self.note_request(m, &answer, now);
         }
         answer.unwrap_or_else(Answer::Now)
@@ -778,7 +829,12 @@ impl<L: Launcher> Service<L> {
             return self.submit(m, project, by, now).map(Answer::Now);
         }
         let name = m.need("name").map_err(bad)?.to_string();
-        let run = self.find(&project, &name)?.id;
+        let run = match m.parse::<u64>("run").map_err(bad)? {
+            // Somebody chose this version from a list. By then the name may belong to a newer one.
+            Some(id) if self.state.runs.get(&id).is_some_and(|r| r.project == project && r.name == name) => id,
+            Some(id) => return Err(bad(format!("run {id} is not {name}"))),
+            None => self.find(&project, &name)?.id,
+        };
         if m.verb == "delete" {
             return self.delete(&project, &name, &by, m).map(Answer::Now);
         }
@@ -825,6 +881,24 @@ impl<L: Launcher> Service<L> {
                     }
                     self.restore_program(&self.state.runs[&run])?;
                     self.record(&[Event::Resumed { run, by, time: now }]).map_err(internal)?;
+                }
+                Ok(Answer::Now(self.results(run, now)))
+            }
+            "promote" => {
+                if by != "human" {
+                    let hint = "Work starts as soon as its turn comes. Ask the human if it is urgent";
+                    return Err(error("only_human", "only a human decides which work goes before that of others", hint));
+                }
+                let (r, on) = (&self.state.runs[&run], m.get("on") != Some("0"));
+                if on && (r.waiting() == 0 || r.hold.is_some()) {
+                    return Err(error("not_waiting", format!("nothing of {name} waits"), format!("See: batchli results {name}")));
+                }
+                if let Some(first) = self.state.blocker(r).filter(|_| on) {
+                    let problem = format!("{name} starts after {}", first.name);
+                    return Err(error("starts_after", problem, format!("Promote that one: batchli promote {}", first.name)));
+                }
+                if on || r.promoted.is_some() {
+                    self.record(&[Event::Promoted { run, on, by, time: now }]).map_err(internal)?;
                 }
                 Ok(Answer::Now(self.results(run, now)))
             }
@@ -1947,6 +2021,57 @@ mod tests {
         assert_eq!(b.fake.0.borrow().stopped.len(), 1);
         b.tick();
         assert_eq!(b.fake.0.borrow().stopped.len(), 1, "told once");
+    }
+
+    #[test]
+    fn only_a_human_promotes_and_only_what_waits() {
+        let mut b = Bench::new();
+        b.ask(run_with("x", "agent:1", &["a", "b"], Limits { cpus: 8, ..Limits::default() }));
+        b.ask(request("run", "agent:1").with("name", "y").with("arg", "true").with("cpus", 1).with("gpus", 0).with("after", "x"));
+        b.tick();
+        has(&b.verb("promote", "x", "agent:1"), "error", "only_human");
+        has(&b.verb("promote", "y", "human"), "error", "starts_after");
+        assert_eq!(b.verb("promote", "x", "human").get("error"), None);
+        assert!(b.service.state.runs[&1].promoted.is_some());
+        b.restart("boot1");
+        assert!(b.service.state.runs[&1].promoted.is_some(), "it is in the journal");
+        b.ask(request("promote", "human").with("name", "x").with("on", 0));
+        assert!(b.service.state.runs[&1].promoted.is_none());
+        b.finish_all();
+        has(&b.verb("promote", "x", "human"), "error", "not_waiting");
+    }
+
+    #[test]
+    fn a_number_chooses_an_older_version() {
+        let mut b = Bench::new();
+        b.ask(run("x", &["a", "b"]));
+        b.tick();
+        b.verb("rerun", "x", "agent:1");
+        b.tick();
+        has(&b.ask(request("kill", "human").with("name", "x").with("run", 7)), "error", "bad_request");
+        has(&b.ask(request("kill", "human").with("name", "y").with("run", 1)), "error", "bad_request");
+        assert_eq!(b.killed(), 0);
+        b.ask(request("kill", "human").with("name", "x").with("run", 1));
+        assert!(b.service.state.runs[&1].killed() && b.service.state.runs[&2].hold.is_none());
+    }
+
+    #[test]
+    fn statistics_are_gathered_and_can_be_summarized() {
+        let mut b = Bench::new();
+        b.service.started("1", b.now);
+        b.ask(run("x", &["a", "b"]));
+        b.verb("results", "nothing", "agent:1");
+        b.ask(Message::new("mistake").with("submitter", "agent:1").with("problem", "batchli run has no option --foo"));
+        (0..100).for_each(|_| b.tick());
+        b.finish_all();
+        let root = b.folder.0.join("s");
+        let verbs: Vec<String> = crate::log::read(&root, "statistics").into_iter().map(|(_, m)| m.verb).collect();
+        assert_eq!(verbs, ["settings", "mistake", "mistake", "computer", "job", "job"]);
+        let lines = crate::log::read(&root, "statistics");
+        has(&lines[3].1, "jobs", "2.00");
+        let events = crate::journal::read(&root.join("journal")).unwrap();
+        let text = crate::summary::summarize(&events, &lines, 0.0, b.now).unwrap();
+        assert!(text.contains("attempts_ended=ok:2\n") && text.contains("no option --foo"), "{text}");
     }
 
     #[test]

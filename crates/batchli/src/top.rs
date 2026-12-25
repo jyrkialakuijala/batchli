@@ -1,11 +1,11 @@
-//! `batchli-top`: the queue in a terminal window, for people. It only reads: the journal, the reply `status` of the
-//! service, and the control groups of the jobs.
+//! `batchli-top`: the queue in a terminal window, for people. It reads the journal, the reply `status` of the service, and
+//! the control groups of the jobs. It changes something only through requests to the service, as `batchli` does.
 
 use crate::computer;
 use crate::server::{read_config, receive, socket, root};
 use batchli_core::event::Event;
 use batchli_core::message::Message;
-use batchli_core::schedule::Config;
+use batchli_core::schedule::{cap, Config};
 use batchli_core::state::{Run, State};
 use std::collections::HashMap;
 use std::fs::File;
@@ -20,7 +20,11 @@ const HELP: &str = "batchli-top: watch the queue of Batchli in a terminal
   --once    print the picture once and exit, as when the output is not a terminal
   --help
 
-Keys: q quits; the arrows, Page Up, Page Down and Home scroll. NO_COLOR=1 turns colours off.
+Keys: the arrows, Page Up, Page Down, Home and End choose an experiment, and q quits. For the chosen one:
+  s  stop: running items end, and it can be resumed     r  resume
+  x  kill: for good                                     f  repeat the failed items
+  p  promote: it starts next, before all others, as soon as its memory and threads are free. p again undoes it
+Stop and kill ask first, and only y means yes. NO_COLOR=1 turns colours off.
 Bars: █ in use or done, ▒ granted but not in use, or running, · the rest.";
 
 /// Seconds between two measurements.
@@ -160,7 +164,7 @@ impl View {
         self.load = load.split(' ').next().and_then(|l| l.parse().ok()).unwrap_or(0.0);
         let journal = root().and_then(|s| self.read_journal(s.join("journal")));
         self.measure_jobs();
-        let status = ask_status().map(|m| self.read_status(&m));
+        let status = ask(&Message::new("status")).map(|m| self.read_status(&m));
         if status.is_err() {
             self.told.clear();
         }
@@ -194,11 +198,11 @@ fn key_of(unit: &str) -> Option<Key> {
     Some((parts.next()?.strip_prefix('r')?.parse().ok()?, item, attempt))
 }
 
-fn ask_status() -> Result<Message, String> {
+fn ask(m: &Message) -> Result<Message, String> {
     let wrong = |e: std::io::Error| format!("the service does not answer. See: systemctl --user status batchlid ({e})");
     let mut stream = UnixStream::connect(socket()?).map_err(wrong)?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).map_err(wrong)?;
-    stream.write_all(Message::new("status").encode().as_bytes()).map_err(wrong)?;
+    stream.write_all(m.encode().as_bytes()).map_err(wrong)?;
     receive(&stream).map_err(|e| format!("the service does not answer ({e})"))
 }
 
@@ -320,6 +324,78 @@ struct Picture {
     head: Vec<String>,
     /// Scrolls.
     body: Vec<String>,
+    /// The runs in the body, with their first line and how many lines they have.
+    rows: Vec<(u64, usize, usize)>,
+}
+
+/// What can be done to a run, with its key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action {
+    Stop,
+    Kill,
+    Resume,
+    Retry,
+    Promote,
+    Demote,
+}
+
+impl Action {
+    const ALL: [(u8, Action, &'static str, &'static str); 6] = [
+        (b'p', Action::Promote, "promote", "p run next"),
+        (b'p', Action::Demote, "promote", "p not next"),
+        (b's', Action::Stop, "stop", "s stop"),
+        (b'r', Action::Resume, "resume", "r resume"),
+        (b'f', Action::Retry, "retry", "f repeat failed"),
+        (b'x', Action::Kill, "kill", "x kill"),
+    ];
+
+    fn possible(self, r: &Run) -> bool {
+        match self {
+            Action::Stop => r.unfinished() && r.hold.is_none(),
+            Action::Kill => r.unfinished() && !r.killed(),
+            Action::Resume => r.hold.is_some() && !r.killed() && r.ended(),
+            Action::Retry => r.failed > 0 && r.hold.is_none(),
+            Action::Promote => r.waiting() > 0 && r.hold.is_none() && r.promoted.is_none(),
+            Action::Demote => r.promoted.is_some(),
+        }
+    }
+    fn verb(self) -> &'static str {
+        Self::ALL.iter().find(|a| a.1 == self).map_or("", |a| a.2)
+    }
+    /// A question before work is lost.
+    fn question(self, r: &Run) -> Option<String> {
+        let count = |n: usize, what: &str| format!("{} {what}", plural(n, "item"));
+        let jobs = format!("{} and {}", count(r.running().len(), "running"), count(r.waiting(), "waiting"));
+        let version = if r.generation > 1 { format!(" v{}", r.generation) } else { String::new() };
+        match self {
+            Action::Stop => Some(format!("Stop {}{version} of {}, with {jobs}? y/n", r.name, r.submitter)),
+            Action::Kill => Some(format!("Kill {}{version} of {} for good, with {jobs}? y/n", r.name, r.submitter)),
+            Action::Resume | Action::Retry | Action::Promote | Action::Demote => None,
+        }
+    }
+    /// Ask the service, and tell what came of it.
+    fn carry_out(self, r: &Run) -> String {
+        // An agent that uses this program is still an agent.
+        let by = crate::client::submitter(&|k| std::env::var(k).ok(), true);
+        let m = Message::new(self.verb()).with("project", &r.project).with("name", &r.name).with("run", r.id);
+        let m = m.with("on", u8::from(self != Action::Demote));
+        match ask(&m.with("directory", &r.directory).with("submitter", by)) {
+            Ok(m) if m.verb == "error" => format!("✕ {}. {}", m.get("problem").unwrap_or("refused"), m.get("hint").unwrap_or("")),
+            Ok(_) if self == Action::Promote => format!("{} starts next, as soon as there is room", r.name),
+            Ok(_) if self == Action::Demote => format!("{} is back in its usual place", r.name),
+            Ok(m) => format!("{}: {}", r.name, m.get("state").unwrap_or("done")),
+            Err(e) => format!("✕ {e}"),
+        }
+    }
+}
+
+/// What the person has chosen and is asked.
+#[derive(Default)]
+struct Control {
+    chosen: Option<u64>,
+    /// Waits for y. The run is named by its number, so the answer cannot reach another one.
+    asked: Option<(Action, u64)>,
+    said: Option<String>,
 }
 
 impl View {
@@ -327,7 +403,7 @@ impl View {
         COLOURS[self.projects.iter().position(|p| p == project).unwrap_or(0) % COLOURS.len()]
     }
 
-    fn picture(&self, config: &Config, width: usize, colours: bool) -> Picture {
+    fn picture(&self, config: &Config, width: usize, colours: bool, chosen: Option<u64>) -> Picture {
         let width = width.min(WIDEST);
         let runs: Vec<&Run> = self.state.active().collect();
         let (mut jobs, mut cap, mut cpus, mut used, mut busy) = (0, 0.0, 0, 0.0, 0.0);
@@ -384,9 +460,10 @@ impl View {
         }
         head.push(String::new());
 
-        let mut body = Vec::new();
+        let (mut body, mut rows) = (Vec::new(), Vec::new());
         for r in runs {
-            body.extend(self.unfinished(r, width, colours));
+            rows.push((r.id, body.len(), 2));
+            body.extend(self.unfinished(r, config, width, colours, chosen == Some(r.id)));
         }
         let mut ended: Vec<&Run> = self.state.runs.values().filter(|r| r.ended()).collect();
         ended.sort_by(|a, b| b.latest().total_cmp(&a.latest()));
@@ -395,8 +472,11 @@ impl View {
             line.add("Ended", BOLD, width);
             body.push(line.text);
         }
-        body.extend(ended.into_iter().take(ENDED_RUNS).map(|r| self.ended(r, width, colours)));
-        Picture { head, body }
+        for r in ended.into_iter().take(ENDED_RUNS) {
+            rows.push((r.id, body.len(), 1));
+            body.push(self.ended(r, width, colours, chosen == Some(r.id)));
+        }
+        Picture { head, body, rows }
     }
 
     /// The name and project of a run, in so many columns.
@@ -411,14 +491,24 @@ impl View {
         line.to(end);
     }
 
+    /// What a run waits for, with the amount that its next item needs.
+    fn need(&self, r: &Run, config: &Config, reason: &str) -> String {
+        let Some(item) = r.first_waiting().filter(|_| reason.starts_with("memory") || reason == "cpus") else { return reason.into() };
+        let memory = gib(cap(&self.state, config, r, item) as f64);
+        match reason.strip_prefix("memory") {
+            Some(rest) => format!("{memory} GiB memory{rest}"),
+            None => plural(r.limits.cpus as usize, "thread"),
+        }
+    }
+
     /// Two lines and an empty one: what it is and what it waits for, then its progress.
-    fn unfinished(&self, r: &Run, width: usize, colours: bool) -> [String; 3] {
+    fn unfinished(&self, r: &Run, config: &Config, width: usize, colours: bool, chosen: bool) -> [String; 3] {
         let told = self.told.get(&r.id).cloned().unwrap_or_default();
         let (running, total) = (r.running().len(), r.entries.len().max(1) as f64);
         let mut first = Line::new(colours);
         let right = match (&told, running) {
             (_, 0) if r.hold.is_some() => r.state_name(),
-            (Told { waits: Some(w), .. }, 0) => format!("waits for {w}"),
+            (Told { waits: Some(w), .. }, 0) => format!("waits for {}", self.need(r, config, w)),
             (_, 0) => "waits".into(),
             (Told { left: Some((_, b)), .. }, _) if *b <= 0.0 => "longer than expected".into(),
             (Told { left: Some((a, b)), .. }, _) => format!("{} to {} s left", seconds(*a), seconds(*b)),
@@ -427,7 +517,9 @@ impl View {
                 format!("{} s so far", seconds(self.now - since))
             }
         };
+        let right = if r.promoted.is_some() && r.waiting() > 0 { format!("next: {right}") } else { right };
         let (right, columns) = fit(&right, width / 2);
+        first.add(if chosen { "▶ " } else { "" }, BOLD, width);
         self.name(&mut first, r, width.saturating_sub(columns));
         first.add(&right, SOFT, columns);
 
@@ -452,11 +544,12 @@ impl View {
         [first.text, second.text, String::new()]
     }
 
-    fn ended(&self, r: &Run, width: usize, colours: bool) -> String {
+    fn ended(&self, r: &Run, width: usize, colours: bool, chosen: bool) -> String {
         let good = r.failed == 0 && r.hold.is_none();
         let mut line = Line::new(colours);
-        let mark = if good { "✓ " } else if r.hold.is_some() { "■ " } else { "✕ " };
+        let mark = if good { "✓" } else if r.hold.is_some() { "■" } else { "✕" };
         line.add(mark, if r.failed > 0 { RED } else { SOFT }, width);
+        line.add(if chosen { "▶" } else { " " }, BOLD, width);
         line.add(&clock(r.latest(), self.now, false), SOFT, width.saturating_sub(line.width));
         line.to(14);
         let mut right = format!("{} of {}", r.done, r.entries.len());
@@ -564,37 +657,122 @@ impl Drop for Terminal {
     }
 }
 
-/// The new first line of the body after some keys, or None to quit.
-fn press(keys: &[u8], first: usize, page: usize) -> Option<usize> {
-    let page = page.saturating_sub(1).max(1);
-    Some(match keys {
-        [b'q' | b'Q' | 3 | 4, ..] | [27] => return None,
-        b"\x1b[A" | b"\x1bOA" | b"k" => first.saturating_sub(1),
-        b"\x1b[B" | b"\x1bOB" | b"j" => first + 1,
-        b"\x1b[5~" => first.saturating_sub(page),
-        b"\x1b[6~" | b" " => first + page,
-        b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" | b"g" => 0,
-        // Several presses of an arrow in one reading.
-        k if k.len() > 3 && k.len() % 3 == 0 => k.chunks(3).try_fold(first, |f, k| press(k, f, page + 1))?,
-        _ => first,
-    })
+/// A key that a terminal sent, and what is left. A sequence that is not known counts as one key.
+fn key(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let length = match bytes {
+        [27, b'[' | b'O', rest @ ..] => 2 + rest.iter().position(|b| (0x40..=0x7e).contains(b)).map_or(rest.len(), |i| i + 1),
+        [] => 0,
+        _ => 1,
+    };
+    bytes.split_at(length)
 }
 
-/// The lines of the screen: the head, a part of the body, and the keys.
-fn compose(p: Picture, height: usize, first: &mut usize, colours: bool, width: usize) -> Vec<String> {
+impl Control {
+    /// React to the keys. False to quit.
+    fn press(&mut self, mut keys: &[u8], state: &State, p: &Picture, page: usize, act: &mut dyn FnMut(Action, &Run) -> String) -> bool {
+        while !keys.is_empty() {
+            let (key, rest) = key(keys);
+            keys = rest;
+            if !self.one(key, state, p, page, act) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn one(&mut self, key: &[u8], state: &State, p: &Picture, page: usize, act: &mut dyn FnMut(Action, &Run) -> String) -> bool {
+        self.said = None;
+        if let Some((action, id)) = self.asked.take() {
+            // It may have ended while the question was on the screen.
+            match state.runs.get(&id).filter(|r| action.possible(r)) {
+                Some(r) if key == b"y" => self.said = Some(act(action, r)),
+                Some(_) => self.said = Some(format!("Nothing was done: {} needs y", action.verb())),
+                None => self.said = Some("Nothing was done: it has ended".into()),
+            }
+            return !matches!(key, [3 | 4]);
+        }
+        let last = p.rows.len().saturating_sub(1);
+        let at = p.rows.iter().position(|(id, ..)| Some(*id) == self.chosen);
+        // A page in runs: until the lines between them fill it.
+        let far = |i: usize| p.rows[i].1.abs_diff(p.rows[at.unwrap_or(0)].1) < page.saturating_sub(2).max(1);
+        let to = match key {
+            [b'q' | b'Q' | 3 | 4] => return false,
+            // Escape first drops the choice.
+            [27] if self.chosen.is_none() => return false,
+            [27] => {
+                self.chosen = None;
+                return true;
+            }
+            _ if p.rows.is_empty() => return true,
+            b"\x1b[A" | b"\x1bOA" | b"k" => at.map_or(0, |i| i.saturating_sub(1)),
+            b"\x1b[B" | b"\x1bOB" | b"j" => at.map_or(0, |i| (i + 1).min(last)),
+            b"\x1b[5~" => (0..=at.unwrap_or(0)).find(|&i| far(i)).unwrap_or(0),
+            b"\x1b[6~" | b" " => (at.unwrap_or(0)..=last).rev().find(|&i| far(i)).unwrap_or(last),
+            b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" | b"g" => 0,
+            b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" | b"G" => last,
+            [k] => {
+                let run = self.chosen.and_then(|id| state.runs.get(&id));
+                // One key may have two meanings, of which one is possible.
+                let of_key = || Action::ALL.into_iter().filter(|a| a.0 == *k).map(|a| a.1);
+                let possible = of_key().find(|a| run.is_some_and(|r| a.possible(r)));
+                let Some(action) = possible.or_else(|| of_key().next()) else { return true };
+                let Some(r) = run else {
+                    self.said = Some("First choose an experiment with ↑ or ↓".into());
+                    return true;
+                };
+                if !action.possible(r) {
+                    self.said = Some(format!("There is nothing to {} in {}", action.verb(), r.name));
+                } else if action.question(r).is_some() {
+                    self.asked = Some((action, r.id));
+                } else {
+                    self.said = Some(act(action, r));
+                }
+                return true;
+            }
+            _ => return true,
+        };
+        self.chosen = Some(p.rows[to].0);
+        true
+    }
+
+    /// The last line: a question, an answer, or the keys that do something now.
+    fn foot(&self, state: &State, colours: bool, width: usize, hidden: (usize, usize)) -> String {
+        let mut line = Line::new(colours);
+        let question = self.asked.and_then(|(action, id)| action.question(state.runs.get(&id)?));
+        if let Some(text) = question.as_ref().or(self.said.as_ref()) {
+            // The end of a question must stay visible.
+            let (start, end) = text.split_at(if question.is_some() { text.len() - 5 } else { text.len() });
+            line.add(start, BOLD, width.saturating_sub(end.len()));
+            line.add(end, BOLD, width.saturating_sub(line.width));
+            return line.text;
+        }
+        let chosen = self.chosen.and_then(|id| state.runs.get(&id));
+        let mut words = vec!["q quit".to_string(), "↑↓ choose".into()];
+        if let Some(r) = chosen {
+            words.extend(Action::ALL.iter().filter(|a| a.1.possible(r)).map(|a| a.3.to_string()));
+        }
+        if hidden != (0, 0) {
+            words.push(format!("{} lines above, {} below", hidden.0, hidden.1));
+        }
+        line.add(&words.join("   "), SOFT, width);
+        line.text
+    }
+}
+
+/// The lines of the screen: the head, a part of the body with the chosen run in it, and the last line.
+fn compose(p: Picture, height: usize, first: &mut usize, control: &Control, state: &State, colours: bool, width: usize) -> Vec<String> {
     let room = height.saturating_sub(p.head.len() + 1);
+    if let Some((_, start, length)) = p.rows.iter().find(|(id, ..)| Some(*id) == control.chosen) {
+        // The first run also shows what is above it, such as a title.
+        let start = if *start <= 1 { 0 } else { *start };
+        *first = (*first).max((start + length).saturating_sub(room)).min(start);
+    }
     *first = (*first).min(p.body.len().saturating_sub(room));
     let below = p.body.len().saturating_sub(*first + room);
     let mut lines = p.head;
     lines.extend(p.body.into_iter().skip(*first).take(room));
     lines.resize(height.saturating_sub(1), String::new());
-    let mut foot = Line::new(colours);
-    let more = match (*first, below) {
-        (0, 0) => String::new(),
-        (a, b) => format!("   ↑↓ scroll: {a} lines above, {b} below"),
-    };
-    foot.add(&format!("q quit{more}"), SOFT, width);
-    lines.push(foot.text);
+    lines.push(control.foot(state, colours, width, (*first, below)));
     lines
 }
 
@@ -632,7 +810,7 @@ fn print_once() -> Result<(), String> {
     let mut view = View::default();
     view.refresh();
     let width = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(Terminal::size().0);
-    let p = view.picture(&config, width.max(20), colours());
+    let p = view.picture(&config, width.max(20), colours(), None);
     let text: String = p.head.iter().chain(&p.body).map(|l| l.trim_end().to_string() + "\n").collect();
     // A reader such as `head` may close early.
     let _ = std::io::stdout().write_all(text.as_bytes());
@@ -642,7 +820,7 @@ fn print_once() -> Result<(), String> {
 fn watch() -> Result<(), String> {
     let mut config = read_config()?;
     let mut view = View::default();
-    let (mut first, mut next) = (0, 0.0);
+    let (mut first, mut next, mut control) = (0, 0.0, Control::default());
     let colours = colours();
     let mut terminal = Terminal::new()?;
     while !QUIT.load(Ordering::Relaxed) {
@@ -655,15 +833,24 @@ fn watch() -> Result<(), String> {
             next = now + PERIOD;
         }
         let (width, height) = Terminal::size();
-        let p = view.picture(&config, width.max(20), colours);
+        let p = view.picture(&config, width.max(20), colours, control.chosen);
         let page = height.saturating_sub(p.head.len() + 1);
-        if !terminal.show(compose(p, height, &mut first, colours, width)) {
+        let shown = Picture { head: Vec::new(), body: Vec::new(), rows: p.rows.clone() };
+        if !terminal.show(compose(p, height, &mut first, &control, &view.state, colours, width)) {
             break;
         }
         let keys = terminal.keys(next - computer::now());
-        match press(&keys, first, page) {
-            Some(f) => first = f,
-            None => break,
+        let mut acted = false;
+        let mut act = |action: Action, r: &Run| {
+            acted = true;
+            action.carry_out(r)
+        };
+        if !control.press(&keys, &view.state, &shown, page, &mut act) {
+            break;
+        }
+        if acted {
+            // Show at once what it did.
+            next = 0.0;
         }
     }
     Ok(())
@@ -695,7 +882,7 @@ mod tests {
     fn a_picture_shows_allocation_and_progress() {
         let mut v = view();
         v.read_status(&Message::new("status").with("run", "sweep project=/p/one state=running done=1/4 running=1 time_left=3..70.5 by=agent:1"));
-        let text = all(v.picture(&config(), 100, false));
+        let text = all(v.picture(&config(), 100, false, None));
         for part in ["1 job running", "1.0 of 90 GiB used, 2.0 granted", "1.5 of 29 busy, 2 granted", "64 of 128 GiB available"] {
             assert!(text.contains(part), "{part} is not in\n{text}");
         }
@@ -703,7 +890,7 @@ mod tests {
             assert!(text.contains(part), "{part} is not in\n{text}");
         }
         v.read_status(&Message::new("status").with("run", "sweep project=/p/one state=running time_left=0..0 by=agent:1"));
-        assert!(all(v.picture(&config(), 100, false)).contains("longer than expected"));
+        assert!(all(v.picture(&config(), 100, false, None)).contains("longer than expected"));
         assert!(!text.contains('\x1b') && !text.contains("private"));
         assert!(v.state.runs[&1].environment.is_empty());
     }
@@ -717,7 +904,7 @@ mod tests {
         v.add("0\tended\trun=2\tindex=1\tattempt=1\ttime=150\tcause=error\tcode=1\tpeak=5\telapsed=50\tcpu=9\tprogress=0\tmost=9\n").unwrap();
         v.add("0\theld\trun=2\tkill=1\tby=agent:a-very-long-name-of-an-agent\treason=\ttime=160\n").unwrap();
         for width in 20..200 {
-            for line in all(v.picture(&config(), width, false)).lines() {
+            for line in all(v.picture(&config(), width, false, Some(2))).lines() {
                 assert!(line.chars().map(columns).sum::<usize>() <= width, "{width}: {line}");
             }
         }
@@ -778,21 +965,120 @@ mod tests {
         assert!((new - (1.0 + 2.0 * (1.0 - (-1f64).exp()))).abs() < 1e-9);
     }
 
+    /// Keys, and what was asked of the service because of them.
+    fn press(c: &mut Control, v: &View, keys: &[u8]) -> (bool, Vec<(Action, u64)>) {
+        let mut done = Vec::new();
+        let p = v.picture(&config(), 80, false, c.chosen);
+        let go_on = c.press(keys, &v.state, &p, 10, &mut |a, r| {
+            done.push((a, r.id));
+            "did it".into()
+        });
+        (go_on, done)
+    }
+
     #[test]
-    fn keys_scroll_and_quit() {
-        assert_eq!(press(b"q", 5, 10), None);
-        assert_eq!(press(&[3], 5, 10), None);
-        assert_eq!(press(b"\x1b[A", 0, 10), Some(0));
-        assert_eq!(press(b"\x1b[B\x1b[B", 5, 10), Some(7));
-        assert_eq!(press(b"\x1b[6~", 5, 10), Some(14));
-        assert_eq!(press(b"", 5, 10), Some(5));
-        let body = |n: usize| Picture { head: vec!["h".into()], body: (0..n).map(|i| i.to_string()).collect() };
-        let mut first = 99;
-        let lines = compose(body(20), 10, &mut first, false, 80);
-        assert_eq!((first, lines.len(), lines[1].as_str(), lines[8].as_str()), (12, 10, "12", "19"));
-        assert_eq!(lines[9], "q quit   ↑↓ scroll: 12 lines above, 0 below");
-        first = 3;
-        assert_eq!(compose(body(2), 10, &mut first, false, 80)[9], "q quit");
-        assert_eq!(compose(body(20), 1, &mut first, false, 80).len(), 1, "never more lines than the window has");
+    fn only_y_after_the_question_stops_or_kills() {
+        let (v, mut c) = (view(), Control::default());
+        assert_eq!(press(&mut c, &v, b"x"), (true, vec![]));
+        assert!(c.said.as_ref().unwrap().starts_with("First choose"));
+        assert_eq!(press(&mut c, &v, b"\x1b[Bx"), (true, vec![]));
+        let foot = |c: &Control, width| c.foot(&v.state, false, width, (0, 0));
+        assert_eq!(foot(&c, 100), "Kill sweep of agent:1 for good, with 1 item running and 2 items waiting? y/n");
+        assert!(foot(&c, 20).ends_with(" y/n"), "{}", foot(&c, 20));
+        for other in [&b"n"[..], b"x", b"\r", b"Y", b"\x1b", b"\x1b[A"] {
+            c.asked = Some((Action::Kill, 1));
+            assert_eq!(press(&mut c, &v, other), (true, vec![]), "{other:?}");
+            assert!(c.asked.is_none() && c.said.as_ref().unwrap().starts_with("Nothing was done"));
+        }
+        // A y that comes later is no answer.
+        assert_eq!(press(&mut c, &v, b"y"), (true, vec![]));
+        assert_eq!(press(&mut c, &v, b"xy"), (true, vec![(Action::Kill, 1)]));
+        assert_eq!(foot(&c, 100), "did it");
+        assert_eq!(press(&mut c, &v, b"sy"), (true, vec![(Action::Stop, 1)]));
+        assert_eq!(press(&mut c, &v, b"r"), (true, vec![]), "it is not stopped");
+        assert_eq!(press(&mut c, &v, b"x\x03"), (false, vec![]));
+    }
+
+    #[test]
+    fn a_waiting_run_tells_its_need_and_can_be_promoted() {
+        let mut v = View { now: 200.0, ..View::default() };
+        v.add(&(JOURNAL.lines().next().unwrap().replace("cpus=2", "cpus=2\tmemory=5368709120") + "\n")).unwrap();
+        let text = |v: &mut View, why: &str| {
+            v.read_status(&Message::new("status").with("run", format!("sweep project=/p/one state=waiting waiting_for={why} by=agent:1")));
+            v.picture(&config(), 120, false, Some(1)).body[0].clone()
+        };
+        assert!(text(&mut v, "memory").ends_with(" waits for 5.0 GiB memory"));
+        assert!(text(&mut v, "memory_used_by_programs_outside_Batchli").ends_with(" 5.0 GiB memory used by programs outside Batchli"));
+        assert!(text(&mut v, "cpus").ends_with(" waits for 2 threads"));
+        assert!(text(&mut v, "a_large_job").ends_with(" waits for a large job"));
+        let mut c = Control::default();
+        assert_eq!(press(&mut c, &v, b"jp"), (true, vec![(Action::Promote, 1)]));
+        v.add("0\tpromoted\trun=1\ton=1\tby=human\ttime=160\n").unwrap();
+        assert!(text(&mut v, "memory").ends_with(" next: waits for 5.0 GiB memory"));
+        press(&mut c, &v, b"?");
+        assert!(c.foot(&v.state, false, 100, (0, 0)).contains("p not next"));
+        assert_eq!(press(&mut c, &v, b"p"), (true, vec![(Action::Demote, 1)]));
+    }
+
+    #[test]
+    fn what_ended_meanwhile_is_left_alone() {
+        let (mut v, mut c) = (view(), Control::default());
+        press(&mut c, &v, b"js");
+        v.add("0\theld\trun=1\tkill=1\tby=human\treason=\ttime=160\n").unwrap();
+        assert_eq!(press(&mut c, &v, b"y"), (true, vec![]));
+        assert_eq!(c.said.as_deref(), Some("Nothing was done: it has ended"));
+    }
+
+    #[test]
+    fn actions_fit_the_state() {
+        let mut v = view();
+        let can = |v: &View| -> String {
+            Action::ALL.iter().filter(|a| a.1.possible(&v.state.runs[&1])).map(|a| a.0 as char).collect()
+        };
+        let end = "0\tended\trun=1\tindex=1\tattempt=1\ttime=150\tcause=error\tcode=1\tpeak=5\telapsed=50\tcpu=9\tprogress=0\tmost=9\n";
+        assert_eq!(can(&v), "psx");
+        v.add("0\theld\trun=1\tkill=0\tby=human\treason=\ttime=160\n").unwrap();
+        assert_eq!(can(&v), "x", "it is still stopping");
+        v.add(end).unwrap();
+        assert_eq!(can(&v), "rx");
+        let mut c = Control { chosen: Some(1), ..Control::default() };
+        assert_eq!(press(&mut c, &v, b"r"), (true, vec![(Action::Resume, 1)]));
+        v.add("0\tresumed\trun=1\tby=human\ttime=161\n").unwrap();
+        assert_eq!(can(&v), "psfx", "an item has failed");
+        v.add("0\theld\trun=1\tkill=1\tby=human\treason=\ttime=162\n").unwrap();
+        assert_eq!(can(&v), "");
+    }
+
+    #[test]
+    fn keys_choose_and_the_chosen_run_stays_visible() {
+        assert_eq!(key(b"\x1b[6~q"), (&b"\x1b[6~"[..], &b"q"[..]));
+        assert_eq!(key(b"\x1b"), (&b"\x1b"[..], &b""[..]));
+        assert_eq!(key(b"\x1b[1;5A"), (&b"\x1b[1;5A"[..], &b""[..]), "the A of a longer sequence is no key");
+        let mut v = view();
+        for run in 2..=20 {
+            let line = JOURNAL.lines().next().unwrap().replace("run=1", &format!("run={run}")).replace("sweep", &format!("n{run}"));
+            v.add(&(line + "\n")).unwrap();
+        }
+        let mut c = Control::default();
+        for (keys, chosen) in [(&b"j"[..], 1), (b"\x1b[B\x1b[B", 3), (b"k", 2), (b"G", 20), (b"j", 20), (b"\x1b[H", 1), (b"\x1b[6~", 3), (b"\x1b[5~", 1)] {
+            assert_eq!(press(&mut c, &v, keys), (true, vec![]));
+            assert_eq!(c.chosen, Some(chosen), "{keys:?}");
+        }
+        let mut first = 0;
+        for keys in [&b"G"[..], b"k", b"g", b" ", b"j", b"j", b"j", b"\x1b[5~"] {
+            press(&mut c, &v, keys);
+            for height in [1, 6, 9, 24] {
+                let p = v.picture(&config(), 80, false, c.chosen);
+                let lines = compose(p, height, &mut first, &c, &v.state, false, 80);
+                assert_eq!(lines.len(), height, "never more lines than the window has");
+                assert!(height < 9 || lines.iter().any(|l| l.starts_with('▶')), "{height}: {lines:#?}");
+            }
+        }
+        assert_eq!(press(&mut c, &v, b"\x1b").0 as u8 + u8::from(c.chosen.is_none()), 2, "escape drops the choice first");
+        for quit in [&b"\x1b"[..], b"q", b"\x03"] {
+            assert!(!press(&mut c, &v, quit).0);
+        }
+        // An empty queue has nothing to choose.
+        assert_eq!(press(&mut Control::default(), &View::default(), b"jG \x1b[5~xy"), (true, vec![]));
     }
 }

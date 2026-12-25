@@ -5,8 +5,7 @@ letting them take the workstation down.
 
 > **Status: early code, in first real use.** The first version of the service and its commands passes its unit tests and
 > has run thousands of tiny jobs, but few real experiments yet. Helpers do not exist yet. A
-> page in the browser and `batchli-top` in a terminal show allocations and progress, without planned work or
-> controls. Protection with stock systemd settings and two small scripts is in [baseline/](baseline/README.md).
+> page in the browser and `batchli-top` in a terminal show allocations and progress, without planned work. Protection with stock systemd settings and two small scripts is in [baseline/](baseline/README.md).
 
 The name means a small batch processing system: *-li* is a Swiss German diminutive.
 
@@ -58,9 +57,14 @@ To watch the queue, run `batchli-top` in a terminal: memory, threads, progress, 
 It takes about 5 MiB of memory and 0.2 % of one thread, so it can stay open. `batchli-top --once` prints the picture
 once.
 
+The arrows choose an experiment, and a key acts on it: `p` runs it next, `s` stops it, `r` resumes it, `x` kills it for
+good, and `f` repeats its failed items. Stop and kill ask first. An experiment that was promoted with `p` (or
+`batchli promote NAME`, for people only) goes before all others, but it still waits until its memory is free, so that
+no running job is put at risk.
+
 ![batchli-top in a terminal: bars for memory and threads, the progress of each experiment, and what has ended](docs/batchli-top.svg)
 
-The page in a browser also has a chart over time and the items of each run. It needs Python, and Rust with the
+The page in a browser takes no memory until it is opened, and ends itself 5 minutes after it is closed. It also has a chart over time and the items of each run. It needs Python, and Rust with the
 target `wasm32-unknown-unknown`:
 
 ```
@@ -68,9 +72,9 @@ crates/batchli-view/build                            # or: RUST_WASM=/path/of/an
 mkdir -p ~/.local/share/batchli-relay
 cp -r crates/batchli-view/{batchli-relay,page} ~/.local/share/batchli-relay/
 ln -sf ~/.local/share/batchli-relay/batchli-relay ~/.local/bin/
-cp service/batchli-relay.service ~/.config/systemd/user/
+cp service/batchli-relay.{service,socket} ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now batchli-relay.service
+systemctl --user enable --now batchli-relay.socket
 batchli-relay link                                   # prints the address, which works on this computer only
 ```
 
@@ -97,6 +101,17 @@ start the service by hand:
 systemctl --user status batchlid                     # is it running, and if not, why
 systemctl --user reset-failed batchlid               # clear the count of failures
 systemctl --user start batchlid
+```
+
+## Statistics for making it better
+
+The service notes once a minute how busy the computer was and which experiments waited for what, how each job used its
+memory over time, and which commands were refused. This stays on the computer, in `statistics` beside the journal, in at
+most two files of about 16 MiB.
+
+```
+batchli statistics --days 7                          # waits, unused memory, wrong predictions, lost work, mistakes
+cargo run --release -p batchli-chaos -- --journal ~/.local/state/batchli/journal   # the same jobs under changed rules
 ```
 
 ## Documents
