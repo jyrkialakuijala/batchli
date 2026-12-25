@@ -2,7 +2,8 @@
 """batchli-relay: serves the page that shows the queue, on this computer only (DESIGN.md, section 11).
 
 It only reads: the journal without the variables of environments, the control groups of the jobs, and `status`.
-It needs nothing but Python, and does nothing while no page is open. `batchli-relay link` prints the address.
+It needs nothing but Python. systemd starts it when a page is opened, and it ends IDLE seconds after the last request, so
+that it takes no memory while nobody looks. `batchli-relay link` prints the address.
 """
 import glob, hmac, json, os, re, secrets, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +20,7 @@ PORT = int(os.environ.get("BATCHLI_PORT", "8377"))
 SLICE = f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/batchli.slice"
 FILES = {"": ("page.html", "text/html; charset=utf-8"), "view.js": ("view.js", "text/javascript; charset=utf-8"),
          "view.wasm": ("view.wasm", "application/wasm")}
+IDLE = float(os.environ.get("BATCHLI_IDLE", "300"))  # a page in the background asks only once a minute
 CHUNK = 4 << 20  # bytes of the journal in one reply
 UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 
@@ -123,8 +125,10 @@ class Cache:
 class Handler(BaseHTTPRequestHandler):
     timeout = 20
     secret = b""
+    asked = time.monotonic()
 
     def do_GET(self):
+        Handler.asked = time.monotonic()
         hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
         url = urlsplit(self.path)
         parts = url.path.split("/", 2)
@@ -173,4 +177,14 @@ if __name__ == "__main__":
         sys.exit("Use: batchli-relay, or: batchli-relay link")
     else:
         Handler.secret = token().encode()
-        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+        by_systemd = os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1"
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler, bind_and_activate=not by_systemd)
+        if by_systemd:
+            # systemd keeps listening, so a request that comes while this program ends starts it again.
+            server.socket.close()
+            server.socket = socket.socket(fileno=3)
+            server.timeout = 5
+            while time.monotonic() - Handler.asked < IDLE:
+                server.handle_request()
+        else:
+            server.serve_forever()

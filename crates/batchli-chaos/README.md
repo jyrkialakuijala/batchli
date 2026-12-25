@@ -28,7 +28,7 @@ experiments, in the same order, from the same seed.
 - **The same rules hold with Batchli,** although in reality the kernel would then end a job before anything else.
 
 Not counted: what a lost agent knew, the slowdown when many more threads run than the computer has, and disk. The first
-two favour the side without Batchli. None of this has been compared with a recorded day of a real computer: the
+two favour the side without Batchli. The agents and their jobs are invented: the
 differences between the scenarios say more than the absolute numbers.
 
 ## What came out
@@ -48,3 +48,24 @@ the same seeds this made the median turnaround 18 % shorter and the useful work 
 12 %. The longest turnaround grew by 2 % and 11 %, less than it varies between seeds.
 
 To compare two versions of the scheduler on the same seeds, run both with `--each`.
+
+## Recorded jobs instead of invented ones
+
+```
+cargo run --release -p batchli-chaos -- --journal ~/.local/state/batchli/journal
+```
+
+schedules the jobs of a real journal anew, with the rules of this version. Submissions come when they came, and items
+need what they needed, but starts and caps are decided again. On the first recorded half day, with 90 experiments that
+can be compared, the change described above gave:
+
+| | Recorded | Before | After |
+|---|---|---|---|
+| Mean wait for the first start, s | 68 | 108 | 58 |
+| Longest wait for the first start, s | 1751 | 2501 | 1330 |
+| Median turnaround, s | 542 | 511 | 476 |
+| Mean turnaround, s | 928 | 1009 | 945 |
+
+Most of the recorded time ran under the older rules. What the replay leaves out: agents that submit their next
+experiment sooner when the last one ends sooner, and that a job needs its memory only later than at its start. Memory
+used by other programs is taken from the statistics, and assumed to be 20 GiB where there are none, as in this table.

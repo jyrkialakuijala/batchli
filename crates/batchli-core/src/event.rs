@@ -61,6 +61,8 @@ pub enum Event {
     Held { run: u64, kill: bool, by: String, reason: String, time: f64 },
     Resumed { run: u64, by: String, time: f64 },
     Retried { run: u64, by: String, time: f64 },
+    /// Next in line, before all others, or back to its usual place.
+    Promoted { run: u64, on: bool, by: String, time: f64 },
     Updated { run: u64, by: String, program: String, stored: Option<String>, hash: Option<String>, time: f64 },
 }
 
@@ -136,6 +138,7 @@ impl Event {
             | Event::Held { run, .. }
             | Event::Resumed { run, .. }
             | Event::Retried { run, .. }
+            | Event::Promoted { run, .. }
             | Event::Updated { run, .. } => *run,
         }
     }
@@ -192,6 +195,9 @@ impl Event {
                 .with("time", time),
             Event::Resumed { run, by, time } => Message::new("resumed").with("run", run).with("by", by).with("time", time),
             Event::Retried { run, by, time } => Message::new("retried").with("run", run).with("by", by).with("time", time),
+            Event::Promoted { run, on, by, time } => {
+                Message::new("promoted").with("run", run).with("on", u8::from(*on)).with("by", by).with("time", time)
+            }
             Event::Updated { run, by, program, stored, hash, time } => {
                 let mut m = Message::new("updated").with("run", run).with("by", by).with("program", program);
                 m.push("time", time);
@@ -254,6 +260,7 @@ impl Event {
             }
             "resumed" => Event::Resumed { run, time, by: text(m, "by")? },
             "retried" => Event::Retried { run, by: text(m, "by")?, time },
+            "promoted" => Event::Promoted { run, on: m.get("on") == Some("1"), by: text(m, "by")?, time },
             "updated" => Event::Updated {
                 run,
                 by: text(m, "by")?,
@@ -270,6 +277,13 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promotions_round_trip() {
+        for on in [true, false] {
+            round_trip(Event::Promoted { run: 3, on, by: "human".into(), time: 1.5 });
+        }
+    }
 
     fn round_trip(event: Event) {
         let line = event.encode().encode_line();

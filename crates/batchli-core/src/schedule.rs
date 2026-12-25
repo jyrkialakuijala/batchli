@@ -293,11 +293,13 @@ impl Scheduler {
         while !candidates.is_empty() {
             // A run that has waited too long goes first, and what passes it may not delay it.
             let patient = |r: &&Run| self.blocked_since.get(&r.id).is_some_and(|&t| now - t >= config.patience);
-            let overdue = candidates
-                .iter()
-                .filter(|r| patient(r))
-                .min_by(|a, b| self.blocked_since[&a.id].total_cmp(&self.blocked_since[&b.id]).then(a.id.cmp(&b.id)))
-                .map(|r| r.id);
+            // Before it goes what a person has promoted, the latest first.
+            let promoted = candidates.iter().filter_map(|r| Some((r.promoted?, r.id))).max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let overdue = promoted.map(|(_, id)| id).or_else(|| {
+                let waited = candidates.iter().filter(|r| patient(r));
+                let first = waited.min_by(|a, b| self.blocked_since[&a.id].total_cmp(&self.blocked_since[&b.id]).then(a.id.cmp(&b.id)));
+                first.map(|r| r.id)
+            });
             let chosen = match overdue {
                 Some(id) => candidates.iter().position(|r| r.id == id).unwrap_or(0),
                 None => self.best(state, config, &candidates, &occupied),
@@ -340,7 +342,9 @@ impl Scheduler {
             candidates.remove(chosen);
             // Its own limit, or memory taken by others, is not a matter of turns: waiting for our jobs would not help.
             // A run that has jobs running gets its turns; otherwise a flood of long jobs would pass the shares.
-            let ours = !matches!(reason, Reason::Jobs | Reason::MemoryOutside) && free.jobs > 0 && running == 0;
+            // Both do not hold for what a person has promoted: it gets all that becomes free, as long as jobs run.
+            let turn = run.promoted.is_some() || (running == 0 && reason != Reason::MemoryOutside);
+            let ours = turn && reason != Reason::Jobs && free.jobs > 0;
             if !ours {
                 self.blocked_since.remove(&run.id);
                 self.promised.remove(&run.id);
@@ -373,9 +377,11 @@ impl Scheduler {
             }
         }
         ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Only what a person has promoted also waits for memory used outside. For all others this would leave too much idle.
+        let memory = i128::from(free.memory).min(if run.promoted.is_some() { free.measured } else { i128::MAX });
         let mut left = Reservation {
             start: now,
-            memory: i128::from(free.memory) - i128::from(cap),
+            memory: memory - i128::from(cap),
             cpus: free.cpus - i64::from(run.limits.cpus),
             gpus: free.gpus - i64::from(run.limits.gpus),
         };
@@ -803,6 +809,79 @@ mod tests {
         assert_eq!(count(&d, large), 0);
         carry_out(&mut s, &d);
         assert_eq!(count(&scheduler.decide(&s, &config(), &plenty(), 2110.0), small), 0, "the room is used only once");
+    }
+
+    fn promote(s: &mut State, run: u64, on: bool, time: f64) {
+        s.apply(&Event::Promoted { run, on, by: "human".into(), time }).unwrap();
+    }
+
+    #[test]
+    fn a_promoted_run_is_next_at_once() {
+        let (mut s, mut scheduler, long, big) = a_large_job_waits();
+        let new = add_with(&mut s, "/precious/new", "new", 9, |x| x.limits.memory = Some(5 * G));
+        let mut without = s.clone();
+        assert_eq!(count(&scheduler.decide(&without, &config(), &plenty(), 1410.0), new), 2, "10 GiB are free");
+        // No patience is needed. Its cap still has to fit, so nothing that runs is at risk.
+        promote(&mut s, big, true, 1410.0);
+        let d = scheduler.decide(&s, &config(), &plenty(), 1411.0);
+        assert_eq!(d.waiting[&big], Reason::Memory);
+        assert_eq!(count(&d, new), 2, "beside it is room for two");
+        for i in 0..6 {
+            end(&mut s, long, i, Cause::Ok);
+            let d = scheduler.decide(&s, &config(), &plenty(), 1420.0);
+            assert_eq!(count(&d, big), usize::from(i >= 4), "{i}");
+            if i >= 4 {
+                break;
+            }
+        }
+        promote(&mut without, big, true, 1.0);
+        promote(&mut without, big, false, 2.0);
+        assert_eq!(count(&scheduler.decide(&without, &config(), &plenty(), 1430.0), new), 2, "back to its usual place");
+    }
+
+    #[test]
+    fn the_latest_promotion_goes_first_and_against_every_share() {
+        let mut s = State::default();
+        let of = |s: &mut State, project: &str, name: &str| add_with(s, project, name, 100, |x| x.limits.memory = Some(20 * G));
+        let (precious, a, b) = (of(&mut s, "/precious", "p"), of(&mut s, "/other", "a"), of(&mut s, "/other", "b"));
+        let decide = |s: &State| {
+            let d = Scheduler::default().decide(s, &config(), &plenty(), 10.0);
+            [precious, a, b].map(|r| count(&d, r))
+        };
+        promote(&mut s, a, true, 1.0);
+        assert_eq!(decide(&s), [0, 3, 0]);
+        promote(&mut s, b, true, 2.0);
+        assert_eq!(decide(&s), [0, 0, 3]);
+        s.apply(&Event::Held { run: b, kill: false, by: "human".into(), reason: String::new(), time: 3.0 }).unwrap();
+        assert_eq!((decide(&s), s.runs[&b].promoted), ([0, 3, 0], None));
+    }
+
+    #[test]
+    fn a_promoted_run_waits_for_memory_used_outside_without_blocking_an_empty_queue() {
+        let mut s = State::default();
+        let small = add_with(&mut s, "/precious/s", "small", 9, |x| x.limits.memory = Some(2 * G));
+        start(&mut s, small, 0, 2 * G);
+        let big = add_with(&mut s, "/precious/b", "big", 1, |x| x.limits.memory = Some(30 * G));
+        promote(&mut s, big, true, 1.0);
+        let tight = Measured { memory_available: 30 * G, disk_free: 1 << 40, used: HashMap::new() };
+        let mut scheduler = Scheduler::default();
+        let d = scheduler.decide(&s, &config(), &tight, 10.0);
+        assert_eq!((d.waiting[&big], count(&d, small)), (Reason::MemoryOutside, 0), "what becomes free is for the large job");
+        end(&mut s, small, 0, Cause::Ok);
+        assert!(count(&scheduler.decide(&s, &config(), &tight, 20.0), small) > 0, "to wait for our jobs would not help");
+    }
+
+    #[test]
+    fn a_promotion_lasts_until_the_run_ends() {
+        let mut s = State::default();
+        let id = add(&mut s, "/p", "x", 1);
+        promote(&mut s, id, true, 1.0);
+        start(&mut s, id, 0, G);
+        end(&mut s, id, 0, Cause::MemoryCap);
+        assert!(s.runs[&id].promoted.is_some(), "it needs another attempt");
+        start(&mut s, id, 0, 2 * G);
+        end(&mut s, id, 0, Cause::Ok);
+        assert!(s.runs[&id].promoted.is_none());
     }
 
     #[test]

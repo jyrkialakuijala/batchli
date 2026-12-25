@@ -1,0 +1,9 @@
+# Listens for the page that shows the queue, and starts batchli-relay.service when it is opened. On this computer only.
+[Unit]
+Description=Page of Batchli, started when it is opened
+
+[Socket]
+ListenStream=127.0.0.1:8377
+
+[Install]
+WantedBy=sockets.target

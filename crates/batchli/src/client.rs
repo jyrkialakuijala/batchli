@@ -47,7 +47,10 @@ pub fn main(words: Vec<OsString>) -> i32 {
     };
     let command = match parse(&words) {
         Ok(command) => command,
-        Err(r) => return refuse(&r.problem, &r.hint),
+        Err(r) => {
+            tell_mistake(&r.problem);
+            return refuse(&r.problem, &r.hint);
+        }
     };
     match carry_out(command) {
         Ok(code) => code,
@@ -63,6 +66,15 @@ fn refuse(problem: &str, hint: &str) -> i32 {
     USAGE
 }
 
+/// Let the statistics know which form of a command was expected. Without the service, or when it is busy, nothing happens.
+fn tell_mistake(problem: &str) {
+    let (Ok(path), Ok(c)) = (socket(), caller()) else { return };
+    if let Ok(mut stream) = UnixStream::connect(path) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        let _ = stream.write_all(Message::new("mistake").with("submitter", c.submitter).with("problem", problem).encode().as_bytes());
+    }
+}
+
 struct Caller {
     directory: String,
     project: String,
@@ -75,7 +87,7 @@ fn project_of(directory: &Path) -> PathBuf {
 }
 
 /// Agents name themselves through their session. Only a terminal without an agent is a human.
-fn submitter(get: &dyn Fn(&str) -> Option<String>, terminal: bool) -> String {
+pub fn submitter(get: &dyn Fn(&str) -> Option<String>, terminal: bool) -> String {
     let session = ["BATCHLI_SUBMITTER", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"].iter().find_map(|k| get(k)).filter(|s| !s.is_empty());
     match session {
         Some(s) => {
@@ -160,6 +172,10 @@ fn carry_out(command: Command) -> Result<i32, String> {
             return Ok(0);
         }
         Command::Report { pairs } => return report(&pairs),
+        Command::Statistics { days } => {
+            print!("{}", crate::summary::of(&crate::server::root()?, days)?);
+            return Ok(0);
+        }
         Command::Run(run) => return submit(*run),
         Command::Logs { name, item } => {
             let mut m = named("logs", &name)?;
@@ -187,6 +203,7 @@ fn carry_out(command: Command) -> Result<i32, String> {
             m
         }
         Command::Resume { name, force } => forced(named("resume", &name)?, force),
+        Command::Promote { name, undo } => named("promote", &name)?.with("on", u8::from(!undo)),
         Command::Retry { name, force, environment } => with_secrets(forced(named("retry", &name)?, force), &environment)?,
         Command::Update { name, program, force } => forced(named("update", &name)?.with("program", program), force),
         Command::Delete { name, old, force } => {

@@ -88,6 +88,8 @@ pub struct Run {
     pub done: u32,
     pub failed: u32,
     pub hold: Option<Hold>,
+    /// When a person put it before all others, until it ends.
+    pub promoted: Option<f64>,
 }
 
 /// Position in the shuffled order. It depends on the item only, so generations agree and added items fit in.
@@ -303,12 +305,14 @@ impl State {
                         });
                     }
                     Event::Held { kill, by, reason, time, .. } => {
+                        run.promoted = None;
                         // A later stop does not turn a kill into something that can be resumed, nor change who did it.
                         if *kill || !run.killed() {
                             run.hold = Some(Hold { kill: *kill, by: by.clone(), reason: reason.clone(), time: *time });
                         }
                     }
                     Event::Resumed { .. } => run.hold = None,
+                    Event::Promoted { on, time, .. } => run.promoted = on.then_some(*time),
                     Event::Retried { .. } => {
                         for (i, entry) in run.entries.iter_mut().enumerate() {
                             if matches!(entry.status, Status::Failed(_)) {
@@ -371,6 +375,7 @@ impl State {
             done: 0,
             failed: 0,
             hold: None,
+            promoted: None,
         };
         if run.has_items {
             run.add_items(&s.items);
@@ -441,6 +446,9 @@ impl State {
                 entry.status = Status::Failed(cause);
                 run.failed += 1;
             }
+        }
+        if run.ended() {
+            run.promoted = None;
         }
     }
 }

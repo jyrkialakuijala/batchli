@@ -50,11 +50,15 @@ pub enum Command {
     Stop { name: String, reason: Option<String>, force: bool },
     Kill { name: String, reason: Option<String>, force: bool },
     Resume { name: String, force: bool },
+    /// For people: next in line, or with `undo` back to the usual place.
+    Promote { name: String, undo: bool },
     Retry { name: String, force: bool, environment: Vec<String> },
     Update { name: String, program: String, force: bool },
     Rerun { name: String, program: Option<String>, environment: Vec<String> },
     Delete { name: String, old: bool, force: bool },
     Report { pairs: Vec<(String, String)> },
+    /// For the authors of Batchli, so not in the help for agents.
+    Statistics { days: f64 },
     Help,
     Version,
 }
@@ -200,6 +204,8 @@ fn known_options(verb: &str) -> String {
         "retry" => &[(&["--failed"], false), (&["--force"], false)],
         "resume" => &[(&["--force"], false)],
         "delete" => &[(&["--old"], false), (&["--force"], false)],
+        "statistics" => &[(&["--days"], true)],
+        "promote" => &[(&["--undo"], false)],
         _ => &[],
     };
     if known.is_empty() {
@@ -268,6 +274,14 @@ pub fn parse(words: &[String]) -> Result<Command, Refusal> {
             })?;
             Ok(Command::Resume { name, force })
         }
+        "promote" => {
+            let mut undo = false;
+            let name = one_name("promote", rest, &[(&["--undo"], false)], |_, _| {
+                undo = true;
+                Ok(())
+            })?;
+            Ok(Command::Promote { name, undo })
+        }
         "retry" => {
             let (mut force, mut environment) = (false, Vec::new());
             let known: &[Known] = &[(&["--failed"], false), (&["--force"], false), (&["--env"], true)];
@@ -316,6 +330,17 @@ pub fn parse(words: &[String]) -> Result<Command, Refusal> {
                 Ok(())
             })?;
             Ok(Command::Delete { name, old, force })
+        }
+        "statistics" => {
+            let mut days = 7.0;
+            let plain = plain_words("statistics", rest, &[(&["--days"], true)], |o, v| {
+                days = v.parse().ok().filter(|d| *d > 0.0 && *d < 1e5).ok_or_else(|| Refusal {
+                    problem: format!("{o} {v} is not a number of days"),
+                    hint: "Write: batchli statistics --days 7".into(),
+                })?;
+                Ok(())
+            })?;
+            if plain.is_empty() { Ok(Command::Statistics { days }) } else { refuse("batchli statistics takes no name", "Write: batchli statistics --days 7") }
         }
         "report" => {
             if rest.is_empty() {
@@ -512,6 +537,18 @@ mod tests {
                 r.hint
             }
             Ok(c) => panic!("{line:?} was accepted: {c:?}"),
+        }
+    }
+
+    #[test]
+    fn commands_for_people() {
+        let read = |words: &str| parse(&words.split(' ').map(String::from).collect::<Vec<_>>());
+        assert_eq!(read("promote x"), Ok(Command::Promote { name: "x".into(), undo: false }));
+        assert_eq!(read("promote --undo x"), Ok(Command::Promote { name: "x".into(), undo: true }));
+        assert_eq!(read("statistics"), Ok(Command::Statistics { days: 7.0 }));
+        assert_eq!(read("statistics --days 0.5"), Ok(Command::Statistics { days: 0.5 }));
+        for wrong in ["promote", "promote x y", "statistics x", "statistics --days 0", "statistics --days x", "statistics --days nan"] {
+            assert!(read(wrong).is_err(), "{wrong}");
         }
     }
 

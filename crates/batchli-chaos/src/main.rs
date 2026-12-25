@@ -1,6 +1,7 @@
 //! Agents overload one computer, with and without Batchli. See README.md beside this crate.
 #![forbid(unsafe_code)]
 
+mod replay;
 mod workload;
 mod world;
 
@@ -21,7 +22,9 @@ const HELP: &str = "batchli-chaos: simulate agents that overload one computer, w
                        agent are lost (0.1)
   --each               also print every seed, to compare two versions of Batchli
   --night-watch        somebody can restart the computer at night too
-  --patience S         how long a large job waits until smaller ones may no longer pass it, in Batchli (its default)";
+  --patience S         how long a large job waits until smaller ones may no longer pass it, in Batchli (its default)
+  --journal FILE       instead of a simulation: the jobs recorded in this journal, scheduled anew by this version with the
+                       settings of this computer. Only --patience also counts";
 
 const SCENARIOS: [(&str, Scenario); 5] = [
     ("without, 1 in 4 does not look", Scenario { batchli: false, bypass: 0.0, careless: 0.25 }),
@@ -36,12 +39,13 @@ struct Options {
     seeds: u64,
     threads: usize,
     each: bool,
+    journal: Option<std::path::PathBuf>,
 }
 
 fn options() -> Result<Options, String> {
     let computer = Computer { memory: 128.0 * GIB, swap: 8.0 * GIB, threads: 32 };
     let settings = Settings { computer, days: 14.0, load: 1.0, agents: None, session_crash: 0.1, night_watch: false, patience: None };
-    let mut o = Options { settings, seeds: 20, threads: 2, each: false };
+    let mut o = Options { settings, seeds: 20, threads: 2, each: false, journal: None };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
         if word == "--night-watch" {
@@ -50,6 +54,10 @@ fn options() -> Result<Options, String> {
         }
         if word == "--each" {
             o.each = true;
+            continue;
+        }
+        if word == "--journal" {
+            o.journal = Some(words.next().ok_or("--journal needs a file")?.into());
             continue;
         }
         if word == "--help" {
@@ -201,6 +209,12 @@ fn report_each(o: &Options, results: &[Vec<Outcome>]) {
 
 fn main() {
     match options() {
+        Ok(Options { journal: Some(path), settings, .. }) => {
+            if let Err(e) = replay::main(&path, settings.patience) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Ok(o) => {
             let results = simulate(&o);
             report(&o, &results);
