@@ -1,0 +1,104 @@
+#!/bin/bash
+# Tests remote-cargo against a private SSH server on this computer, which sees an empty home folder. Needs sshd and bwrap.
+set -euo pipefail
+tool=$(realpath "$(dirname "$0")/remote-cargo")
+# sshd refuses keys below folders that others may write to, so StrictModes is off.
+t=$(mktemp -d "${TMPDIR:-/tmp}/remote-cargo-test.XXXXXX")
+mkdir "$t"/{home,project}
+# Short, because the path of a socket has at most 107 bytes.
+short=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/rct.XXXXXX")
+ssh-keygen -qt ed25519 -N '' -f "$t/host_key"
+ssh-keygen -qt ed25519 -N '' -f "$t/key"
+port=$((20000 + RANDOM % 20000))
+printf '%s\n' "Port $port" 'ListenAddress 127.0.0.1' "HostKey $t/host_key" "AuthorizedKeysFile $t/key.pub" 'UsePAM no' \
+    'StrictModes no' 'PasswordAuthentication no' "PidFile none" >"$t/sshd_config"
+printf '%s\n' 'Host box' 'HostName 127.0.0.1' "Port $port" "IdentityFile $t/key" 'IdentitiesOnly yes' \
+    "UserKnownHostsFile $t/known" 'StrictHostKeyChecking accept-new' >"$t/ssh_config"
+bwrap --unshare-pid --die-with-parent --dev-bind / / --proc /proc --bind "$t/home" "$HOME" --bind "$t" "$t" /usr/sbin/sshd -D -e -f "$t/sshd_config" 2>"$t/sshd.log" &
+server=$!
+trap 'kill $server 2>/dev/null; wait $server 2>/dev/null || true; rm -rf "$t" "$short"' EXIT
+for _ in {1..50}; do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.1; done
+
+export REMOTE_CARGO_SSH="ssh -F $t/ssh_config" REMOTE_CARGO_HOST=box XDG_CONFIG_HOME=$t/config XDG_RUNTIME_DIR=$short
+fail() { echo "FAILED: $*" >&2; cat "$t/out" >&2; exit 1; }
+ok() { echo "ok  $*"; }
+run() { "$tool" "$@" >"$t/out" 2>&1; }
+has() { grep -qF -- "$1" "$t/out" || fail "no \"$1\""; }
+
+cd "$t/project"
+git init -q
+mkdir -p src/bin 'a b' native
+printf '%s\n' '[package]' 'name = "small"' 'version = "0.1.0"' 'edition = "2021"' >Cargo.toml
+echo 'fn main() { println!("one {}", include_str!("../a b/it'"'"'s $x.txt").trim()); }' >src/main.rs
+echo 'fn main() {}' >src/bin/extra.rs
+echo text >"a b/it's \$x.txt"
+echo target >.gitignore
+git add .
+echo 'pub fn later() {}' >src/later.rs
+echo secret >notes.txt
+
+run --status || fail status
+has "threads, load"; has "C++"; has "Python 3"; has "cuda"
+ok "status"
+run build || fail build
+has "not sent, because git does not know it: notes.txt"
+[[ $("$t/project/target/remote/box/debug/small") == "one text" ]] || fail "wrong program"
+there=$(echo "$t"/home/.cache/remote-cargo/*)
+[[ -f $there/source/src/later.rs && ! -e $there/source/notes.txt ]] || fail "wrong files"
+ok "build, names with spaces and quotes, untracked files"
+
+run build || fail "second build"
+! grep -q Compiling "$t/out" || fail "compiled again without a change"
+ok "nothing changed, nothing compiled"
+
+# The clock there may be ahead: the new source is older than the program made from the old one.
+sed -i s/one/two/ src/main.rs
+touch -d '2001-01-01' src/main.rs
+run build || fail "third build"
+[[ $(target/remote/box/debug/small) == "two text" ]] || fail "the change was not noticed"
+ok "a change is noticed whatever its time"
+
+rm src/bin/extra.rs
+run build --release || fail "release build"
+[[ -x target/remote/box/release/small && ! -e $there/source/src/bin/extra.rs && ! -e target/remote/box/release/extra ]] || fail "a deleted file is still there"
+ok "deleted files disappear"
+
+(cd src && RUSTFLAGS='--cfg flag="a"' run check) || fail "check in a folder below"
+echo 'fn main() { let x: u8 = "wrong"; }' >src/main.rs
+code=0; run build || code=$?
+((code == 101)) || fail "exit code $code"
+has "mismatched types"
+ok "errors are shown, with the exit code of cargo"
+
+printf '%s\n' 'fn main() {}' '#[test] fn works() { assert_eq!(1, 1) }' '#[test] #[ignore] fn slow() { std::thread::sleep(std::time::Duration::from_secs(98765)) }' >src/main.rs
+run test works || fail test
+has "1 passed"
+ok "tests run there"
+
+"$tool" test slow -- --ignored >"$t/out" 2>&1 &
+pid=$!
+running() { pgrep -f "^[^ ]*/deps/small-[0-9a-f]* slow" >/dev/null; }
+for _ in {1..150}; do running && break; sleep 0.1; done
+running || fail "the slow test did not start"
+start=$SECONDS
+kill -TERM $pid; wait $pid || true
+((SECONDS - start < 5)) || fail "it did not stop"
+for _ in {1..50}; do running || break; sleep 0.1; done
+! running || fail "it still runs there"
+ok "an interrupted call leaves nothing running"
+
+mkdir "$t/outside" "$t/outside/src"; printf '%s\n' '[package]' 'name = "outside"' 'version = "0.1.0"' >"$t/outside/Cargo.toml"; touch "$t/outside/src/lib.rs"
+cp Cargo.toml "$t/keep"; printf '%s\n' '[dependencies]' 'outside = { path = "../outside" }' >>Cargo.toml
+! run build || fail "a dependency outside was accepted"
+has "outside/Cargo.toml"
+cp "$t/keep" Cargo.toml
+ok "dependencies outside the project are refused"
+
+! run --host '-oProxyCommand=touch x' build || fail "an option as host"
+! run --host nobody.invalid build || fail "an unknown host"
+has "remote-cargo --setup"
+run --clean || fail clean
+[[ ! -e $there ]] || fail "not deleted"
+[[ -z $(ls "$short" | grep -v lock) ]] || fail "temporary files are left"
+ok "wrong hosts, and cleaning"
+echo "all passed"
