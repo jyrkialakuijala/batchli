@@ -362,6 +362,7 @@ pub fn parse(words: &[String]) -> Result<Command, Refusal> {
                 }
                 "output" | "log" | "cat" | "show" => "Use: batchli logs NAME ITEM",
                 "peek" | "result" | "partial" | "progress" => "Use: batchli results NAME",
+                "ai" | "pi" | "ask" | "llm" | "model" => "Use the agent program itself: pi -p 'QUESTION' < /dev/null. Batchli limits its queries",
                 "replace" | "swap" => "Use: batchli update NAME --program ./prog",
                 "after" => "Use: batchli run --after NAME ./prog",
                 _ => "",

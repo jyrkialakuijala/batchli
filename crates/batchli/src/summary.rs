@@ -231,6 +231,12 @@ pub fn summarize(events: &[Event], lines: &[(f64, Message)], since: f64, now: f6
             let [m, c, b] = [memory, cpus, busy].map(|x| percent(x, queued));
             say("pool_while_queued", format!("memory granted {m}, threads granted {c}, threads busy {b}"));
         }
+        let of_ai = |key: &str| computer.iter().map(|m| number(m, key) * number(m, "seconds")).sum::<f64>();
+        let ai_busy: f64 = computer.iter().map(|m| number(m, "ai_busy")).sum();
+        if ai_busy > 0.0 {
+            let (running, waiting) = (of_ai("ai_running") / ai_busy, of_ai("ai_waiting") / ai_busy);
+            say("ai_model_busy", format!("{}, then with {running:.1} queries and {waiting:.1} waiting", percent(ai_busy, covered)));
+        }
         for key in ["pressure_cpu", "pressure_memory", "pressure_io"] {
             let stalled: f64 = computer.iter().map(|m| number(m, key) * number(m, "seconds")).sum();
             say(key, percent(stalled, covered));

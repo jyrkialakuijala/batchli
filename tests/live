@@ -7,12 +7,16 @@
 With BATCHLI_TEST_SLICE=a-b everything runs inside the slice a-b.slice, for example one of low priority.
 Nothing is installed, and everything that was started is removed at the end. Independent parts run at the same time."""
 import concurrent.futures as cf
+import http.server
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.environ.get("BATCHLI_TOOLS", os.path.join(HERE, "target", "debug"))
@@ -21,6 +25,8 @@ SLICE = "%sbatchlilive%d.slice" % ("".join(p + "-" for p in [os.environ.get("BAT
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("BATCHLI", "CLAUDE"))}
 ENV.update(BATCHLI_ROOT=ROOT + "/state", BATCHLI_SOCKET=ROOT + "/socket", BATCHLI_CONFIG=ROOT + "/config",
            BATCHLI_SLICE=SLICE, BATCHLI_SUBMITTER="agent:test")
+with socket.create_server(("127.0.0.1", 0)) as free:
+    GATE = "http://127.0.0.1:%d" % free.getsockname()[1]
 HOG = "x = bytearray(300 << 20); print('fits')"
 
 
@@ -79,7 +85,7 @@ def children_end_with_their_job():
 
 
 def stop_and_kill():
-    for verb, state in (("stop", "stopped"), ("kill", "killed")):
+    for verb, state in (("stop", "stopped"), ("kill", "killed with batchli kill by agent:test")):
         batchli("run", "--name", verb + "me", "--detach", "sleep", "100")
         batchli("wait", verb + "me", "--timeout", "1", code=124)
         batchli(verb, verb + "me")
@@ -137,12 +143,82 @@ def quiet_system_journal():
     assert lines == "", lines
 
 
+class Model(http.server.BaseHTTPRequestHandler):
+    """An AI model that answers with three events in 0.6 seconds and knows how many asked at once."""
+    protocol_version, lock, now, most = "HTTP/1.1", threading.Lock(), 0, 0
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "4")
+        self.end_headers()
+        self.wfile.write(b"list")
+
+    def do_POST(self):
+        asked = self.rfile.read(int(self.headers["Content-Length"]))
+        with Model.lock:
+            Model.now += 1
+            Model.most = max(Model.most, Model.now)
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        try:
+            for text in [str(self.headers["Authorization"]), str(len(asked)), "end"]:
+                event = b"data: %s\n\n" % text.encode()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(event), event))
+                time.sleep(0.2)
+            self.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            pass
+        with Model.lock:
+            Model.now -= 1
+
+    def log_message(self, *_):
+        pass
+
+
+def query(size=100, path="/v1/chat/completions"):
+    body = b'{"max_tokens": 100}'.ljust(size, b"x") if path else None
+    request = urllib.request.Request(GATE + (path or "/models"), body, {"Authorization": "key"})
+    return urllib.request.urlopen(request, timeout=30).read().decode()
+
+
+def ai_gate():
+    """At most two queries at once and 20000 tokens together, from here and from jobs. All else passes at once."""
+    assert query(path=None) == "list"
+    with open(ROOT + "/asks.py", "w") as f:
+        f.write("import urllib.request as u\nr = u.Request('%s/v1/messages', b'{\"max_tokens\": 100}')\nprint(u.urlopen(r).read())\n" % GATE)
+    batchli("run", "--name", "asks", "--detach", "python3 asks.py {}", ":::", "a", "b")
+    with cf.ThreadPoolExecutor(6) as pool:
+        answers = [pool.submit(query, 100 + i) for i in range(6)]
+        time.sleep(0.4)
+        fields = batchli("status").fields
+        assert "running=2 " in fields["ai"] and "queries=2 context_limit=20000" in fields["ai"], fields["ai"]
+        assert " by=" in fields["query"] and "project=/" in fields["query"], fields["query"]
+        for i, a in enumerate(answers):
+            assert a.result() == "data: key\n\ndata: %d\n\ndata: end\n\n" % (100 + i), a.result()
+    assert batchli("wait", "asks", "--timeout", "30").fields["state"] == "done"
+    assert Model.most == 2, Model.most
+    Model.most = 0
+    with cf.ThreadPoolExecutor(3) as pool:
+        assert all("data: end" in a for a in pool.map(query, [30000] * 3))
+    assert Model.most == 1, "together they have too much context"
+    # Who goes away frees the room, and the model hears of it.
+    with socket.create_connection(GATE[7:].split(":")) as s:
+        s.sendall(b"POST /completion HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        s.recv(10)
+    time.sleep(1.5)
+    assert "running=0 waiting=0 context=0 " in batchli("status").fields["ai"]
+
+
 def main():
-    open(ROOT + "/config", "w").write("pool_memory=1500M\npool_cpus=8\nfirst_memory=100M\nreserve_disk=1G\nlog_limit=20M\n")
+    model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    open(ROOT + "/config", "w").write("pool_memory=1500M\npool_cpus=8\nfirst_memory=100M\nreserve_disk=1G\nlog_limit=20M\n"
+                                     "ai_queries=2\nai_context=20000\nai_server=http://127.0.0.1:%d\nai_listen=%s\n" % (model.server_port, GATE[7:]))
     failed, process = 0, service()
     try:
         parts = [items_and_results, single_command, memory_cap, time_limit, children_end_with_their_job, stop_and_kill, environment,
-                 long_log, delete, quiet_system_journal]
+                 long_log, delete, quiet_system_journal, ai_gate]
         chosen = sys.argv[1:]
         parts = [p for p in parts if not chosen or p.__name__ in chosen]
         with cf.ThreadPoolExecutor(len(parts) or 1) as pool:
@@ -160,6 +236,10 @@ def main():
         process.wait()
         time.sleep(0.5)
         process = service()
+        time.sleep(1.2)
+        good = "data: end" in query()
+        failed += not good
+        print("ok     " if good else "FAILED ", "the_gate_opens_again")
         got = batchli("wait", "survive", "--timeout", "40").fields
         rows = [line.split("\t") for line in open(got["rows"])][1:]
         good = got["done"] == "6" and all(row[3] == "1" for row in rows)

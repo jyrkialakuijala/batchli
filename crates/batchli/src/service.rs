@@ -8,6 +8,7 @@ use crate::files::{at, attempt_folder, disk_size, item_folder, run_folder, tail,
 use crate::job::Order;
 use crate::journal::Journal;
 use crate::guard::Shot;
+use crate::gate::Gate;
 use crate::launcher::{End, Launch, Launcher, Observation};
 use crate::log::{Level, Log};
 use crate::programs;
@@ -26,6 +27,7 @@ use batchli_core::state::{Run, State};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 type Key = (u64, u32);
 
@@ -77,6 +79,8 @@ pub struct Service<L: Launcher> {
     waiting: BTreeMap<u64, Reason>,
     log: Log,
     statistics: Statistics,
+    /// The gate before the AI model.
+    pub ai: Arc<Gate>,
     /// CPU time of jobs that is not in the statistics yet.
     cpu: f64,
     /// Jobs that have ended, but whose end could not be written to the journal yet.
@@ -158,9 +162,11 @@ impl<L: Launcher> Service<L> {
         if let Some(notice) = &journal.notice {
             log.trouble(Level::Error, notice, crate::computer::now());
         }
+        let ai = Gate::new(&config);
         Ok(Service {
             state,
             config,
+            ai,
             launcher,
             journal,
             scheduler: Scheduler::default(),
@@ -308,6 +314,7 @@ impl<L: Launcher> Service<L> {
             cpus_granted: 0,
             cpu: std::mem::take(&mut self.cpu),
             waiting: &self.waiting,
+            ai: self.ai.counts(),
         };
         for run in self.state.active() {
             for attempt in run.running().filter_map(|i| run.attempt(i)) {
@@ -806,6 +813,9 @@ impl<L: Launcher> Service<L> {
         };
         let path = |p: &Path| p.display().to_string();
         set("BATCHLI_JOB", format!("{}/{}", run.name, run.entries[item as usize].item.text()));
+        // So that the gate of the AI model knows for whom a program asks.
+        set("BATCHLI_PROJECT", run.project.clone());
+        set("BATCHLI_SUBMITTER", run.submitter.clone());
         set("BATCHLI_OUTPUT_DIR", path(&output));
         set("BATCHLI_STATE", path(&state));
         set("BATCHLI_REPORTS", path(&folder.join("reports")));
@@ -897,7 +907,11 @@ impl<L: Launcher> Service<L> {
     fn answer(&mut self, m: &Message, now: f64) -> Result<Answer, Message> {
         let bad = |e: String| error("bad_request", e, "The client and the service may have different versions");
         if m.verb == "status" {
-            return Ok(Answer::Now(digest::status(&self.state, &self.waiting, now)));
+            let mut reply = digest::status(&self.state, &self.waiting, now);
+            // `next=` stays the last line.
+            let last = reply.fields.len().saturating_sub(1);
+            reply.fields.splice(last..last, self.ai.describe(now));
+            return Ok(Answer::Now(reply));
         }
         if m.verb == "look" {
             return self.look(m.number("run").map_err(bad)?).map(Answer::Now);

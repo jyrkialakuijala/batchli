@@ -1,0 +1,71 @@
+#!/bin/bash
+# Review a project with Lenses (https://github.com/jyrkialakuijala/lenses) on the local AI model, in the queue.
+set -euo pipefail
+
+usage() {
+    cat <<'TEXT'
+batchli-review [--name NAME] [FOLDER] [options of `lenses review`]
+
+Puts a review of the project in FOLDER (default: here) into the queue and returns at once. Its queries take turns
+with those of others at Batchli's gate for the AI model, so many reviews can be in the queue. FOLDER is copied when the review
+starts, so you can go on working. Its own panel is used if it has one (.lenses/panel.json).
+
+The file ~/.config/batchli/review has the options for every review, at least the model: --model llama.cpp/NAME
+
+  batchli-review                        # 20 experts
+  batchli-review --experts 60 --exclude 'data/*'
+  batchli wait review-FOLDER --timeout 9m
+  batchli logs review-FOLDER            # the most important problems, and where the whole list is
+TEXT
+}
+
+if [ "${1-}" = --in-the-queue ]; then
+    shift
+    # Lenses starts `pi` without its extensions, and the one for llama.cpp is needed to reach the model.
+    mkdir -p "$TMPDIR/programs"
+    printf '#!/bin/sh\nexec "%s" -e builtin:llama.cpp "$@"\n' "$(command -v pi)" > "$TMPDIR/programs/pi"
+    chmod +x "$TMPDIR/programs/pi"
+    export PATH="$TMPDIR/programs:$PATH"
+    # More experts at once than queries would push each other out of the model's cache.
+    together=$(batchli status | sed -n 's/^ai=.* queries=\([0-9]*\).*/\1/p')
+    [ "${together:-0}" -gt 0 ] || together=8
+    folder=$BATCHLI_STATE/review
+    # After an interruption the answers so far are used again.
+    lenses review . --run "$folder" --backend pi --call-seconds 14400 --parallel "$together" "$@" >&2
+    for file in todo.md todo.jsonl report.json run.json experts.jsonl findings.jsonl rejected.jsonl; do
+        [ ! -e "$folder/$file" ] || cp "$folder/$file" "$BATCHLI_OUTPUT_DIR/"
+    done
+    batchli report "problems=$(grep -c '^## ' "$folder/todo.md" || true)"
+    # The folder has its final name when this program has ended well.
+    whole=${BATCHLI_OUTPUT_DIR%.partial}
+    echo "The whole list: $whole/todo.md"
+    echo "To work on it: lenses next '$whole' --agent NAME"
+    grep -E '^(## |- Where|- Claim)' "$folder/todo.md" | head -n 30 | cut -c 1-300 || true
+    exit 0
+fi
+
+name='' project=.
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h | --help) usage; exit 0 ;;
+        --name) name=${2:?--name needs a value}; shift 2 ;;
+        --name=*) name=${1#*=}; shift ;;
+        *) break ;;
+    esac
+done
+if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+    project=$1
+    shift
+fi
+cd "$project"
+given=()
+[ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/batchli/review" ] || read -r -a given < "${XDG_CONFIG_HOME:-$HOME/.config}/batchli/review"
+command -v pi > /dev/null || { echo "problem=pi is not installed" >&2; exit 1; }
+command -v lenses > /dev/null || { echo "problem=lenses is not installed" >&2; exit 1; }
+options=(--experts 20 "${given[@]}")
+[ ! -e .lenses/panel.json ] || options+=(--panel "$PWD/.lenses/panel.json")
+if [ -z "$name" ]; then
+    name=review-$(basename "$PWD" | tr -c 'A-Za-z0-9_\n-' '-')
+fi
+# It starts one small program for each session, and the model is elsewhere.
+exec batchli run --detach --name "$name" --mem 3G --cpus 1 --retries 3 "$(realpath "$0")" --in-the-queue "${options[@]}" "$@"

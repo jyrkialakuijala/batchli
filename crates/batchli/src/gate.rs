@@ -1,0 +1,892 @@
+//! A gate before an AI model on another computer. Agent programs such as Pi send their queries to this address instead of the
+//! model's, and need not know more. The gate passes on so many at once, and so much context, as the model has room for. The
+//! rest waits here, where everybody gets a turn.
+//!
+//! Only single queries are limited, never sessions: an agent that thinks or runs a tool takes no room. The gate looks at
+//! what it needs to count and passes everything on as it is, also the key.
+
+use crate::client::{project_of, submitter};
+use crate::computer;
+use crate::log::{tell, Level};
+use batchli_core::schedule::Config;
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const MAX_HEAD: usize = 1 << 16;
+const MAX_BODY: usize = 1 << 28;
+/// What the end of an answer is searched for the count of its tokens.
+const TAIL: usize = 1 << 13;
+/// The names of the longest answer that a query allows, in tokens.
+const LONGEST: [&str; 4] = ["max_tokens", "max_completion_tokens", "max_output_tokens", "n_predict"];
+/// So long a client hears nothing before it gets a sign of life. Many give up after some minutes.
+const SILENCE: Duration = Duration::from_secs(15);
+/// Bytes of a query for each token, before any answer has told the true number. It rather counts too many tokens.
+const BYTES_PER_TOKEN: f64 = 3.0;
+/// The part that each answer has in the learned value.
+const LEARN: f64 = 0.1;
+/// More groups than this are forgotten: they only decide who is next.
+const GROUPS: usize = 1000;
+/// Requests that make the model work. All others, such as the list of models, pass at once.
+const WORK: [&str; 8] = ["completion", "completions", "messages", "responses", "embeddings", "embedding", "infill", "systemone"];
+
+/// For whom a query is.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Who {
+    pid: i32,
+    project: String,
+    submitter: String,
+    /// The run of the queue that it belongs to, if any.
+    run: String,
+}
+
+impl Who {
+    /// Those who take turns: the runs of the queue, and the people and agents who ask directly.
+    fn group(&self) -> String {
+        format!("{}\n{}\n{}", self.project, self.submitter, self.run)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Query {
+    id: u64,
+    who: Who,
+    since: f64,
+    prompt: u64,
+    /// The longest answer that it allows, or nothing if it sets no limit.
+    longest: Option<u64>,
+    answer: u64,
+}
+
+impl Query {
+    /// The room that it may need until its end. A model whose context is full may end the queries of all, so nothing is
+    /// lent here: without a limit of its own, a query needs everything.
+    fn context(&self, all: u64) -> u64 {
+        let most = self.longest.map_or(all, |l| self.prompt.saturating_add(l));
+        let now = self.prompt + self.answer;
+        if all == 0 { now } else { most.min(all).max(now) }
+    }
+
+    fn line(&self, state: &str, all: u64, now: f64) -> String {
+        let run = if self.who.run.is_empty() { String::new() } else { format!(" run={}", self.who.run) };
+        let seconds = (now - self.since).max(0.0);
+        let w = &self.who;
+        format!("{} project={} state={state} seconds={seconds:.0} context={}{run} by={}", w.pid, w.project, self.context(all), w.submitter)
+    }
+}
+
+struct Inner {
+    running: Vec<Query>,
+    /// In the order of their arrival.
+    waiting: Vec<Query>,
+    /// When each group got its last turn, as a count.
+    served: HashMap<String, u64>,
+    count: u64,
+    bytes_per_token: f64,
+}
+
+impl Inner {
+    /// Who is next: the group with the fewest running queries, then people, then the group that has waited the longest for
+    /// its turn. So a review with a hundred questions does not hold up a single one.
+    fn next(&self) -> Option<&Query> {
+        let score = |q: &Query| {
+            let group = q.who.group();
+            let has = self.running.iter().filter(|r| r.who.group() == group).count();
+            (has, q.who.submitter != "human", self.served.get(&group).copied().unwrap_or(0), q.id)
+        };
+        self.waiting.iter().min_by_key(|q| score(q))
+    }
+
+    fn context(&self, all: u64) -> u64 {
+        self.running.iter().map(|q| q.context(all)).sum()
+    }
+}
+
+pub struct Gate {
+    /// How many queries at once, and how many tokens they may have together. No limit if 0.
+    queries: usize,
+    context: u64,
+    /// Host and port of the model, if there is one.
+    server: String,
+    inner: Mutex<Inner>,
+    changed: Condvar,
+}
+
+/// The room of one query. It is free again when this is dropped.
+struct Turn<'a> {
+    gate: &'a Gate,
+    id: u64,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.gate.lock().running.retain(|q| q.id != self.id);
+        self.gate.changed.notify_all();
+    }
+}
+
+impl Gate {
+    pub fn new(config: &Config) -> Arc<Self> {
+        let inner = Inner { running: Vec::new(), waiting: Vec::new(), served: HashMap::new(), count: 0, bytes_per_token: BYTES_PER_TOKEN };
+        Arc::new(Gate {
+            queries: config.ai_queries as usize,
+            context: config.ai_context,
+            server: config.ai_server.clone(),
+            inner: Mutex::new(inner),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic of another thread leaves the lists usable.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait for a turn. `alive` is called about once a second, and says whether anybody still waits for the answer.
+    fn enter(&self, who: Who, bytes: usize, longest: Option<u64>, alive: &mut dyn FnMut() -> bool) -> Option<Turn<'_>> {
+        let mut inner = self.lock();
+        inner.count += 1;
+        let id = inner.count;
+        let prompt = (bytes as f64 / inner.bytes_per_token) as u64;
+        inner.waiting.push(Query { id, who, since: computer::now(), prompt, longest, answer: 0 });
+        let mut looked = Instant::now();
+        loop {
+            // The next one waits until it fits. Smaller ones do not overtake it, or it might wait for ever.
+            let free = self.queries == 0 || inner.running.len() < self.queries;
+            let fits = |q: &Query| self.context == 0 || inner.running.is_empty() || inner.context(self.context) + q.context(self.context) <= self.context;
+            if free && inner.next().is_some_and(|q| q.id == id && fits(q)) {
+                break;
+            }
+            inner = self.changed.wait_timeout(inner, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = Instant::now();
+                // It may write to a slow client, so without the lock.
+                drop(inner);
+                let still = alive();
+                inner = self.lock();
+                if !still {
+                    inner.waiting.retain(|q| q.id != id);
+                    self.changed.notify_all();
+                    return None;
+                }
+            }
+        }
+        let at = inner.waiting.iter().position(|q| q.id == id)?;
+        let mut q = inner.waiting.remove(at);
+        q.since = computer::now();
+        inner.count += 1;
+        if inner.served.len() >= GROUPS {
+            inner.served.clear();
+        }
+        let count = inner.count;
+        inner.served.insert(q.who.group(), count);
+        inner.running.push(q);
+        // There may be room for another one.
+        self.changed.notify_all();
+        Some(Turn { gate: self, id })
+    }
+
+    /// The answer has grown by so many tokens.
+    fn grow(&self, id: u64, tokens: u64) {
+        if let Some(q) = self.lock().running.iter_mut().find(|q| q.id == id) {
+            q.answer += tokens;
+        }
+    }
+
+    /// An answer told how many tokens its query had.
+    fn learn(&self, bytes: usize, tokens: u64) {
+        // Of a short query the template of the model is the larger part.
+        if tokens >= 200 {
+            let mut inner = self.lock();
+            let seen = (bytes as f64 / tokens as f64).clamp(1.0, 8.0);
+            inner.bytes_per_token += LEARN * (seen - inner.bytes_per_token);
+        }
+    }
+
+    /// Queries that run, and that wait.
+    pub fn counts(&self) -> (usize, usize) {
+        let inner = self.lock();
+        (inner.running.len(), inner.waiting.len())
+    }
+
+    /// Lines for `batchli status`.
+    pub fn describe(&self, now: f64) -> Vec<(String, String)> {
+        if self.server.is_empty() {
+            return Vec::new();
+        }
+        let inner = self.lock();
+        let limits = format!("queries={} context_limit={}", self.queries, self.context);
+        let count = format!("running={} waiting={} context={} {limits}", inner.running.len(), inner.waiting.len(), inner.context(self.context));
+        let running = inner.running.iter().map(|q| q.line("running", self.context, now));
+        let waiting = inner.waiting.iter().map(|q| q.line("waiting", self.context, now));
+        std::iter::once(("ai".to_string(), count)).chain(running.chain(waiting).map(|l| ("query".to_string(), l))).collect()
+    }
+
+    /// Open the gate, if the settings name a model.
+    pub fn open(self: &Arc<Self>, listen: &str) {
+        if self.server.is_empty() {
+            return;
+        }
+        match TcpListener::bind(listen) {
+            Ok(listener) => {
+                let gate = self.clone();
+                std::thread::spawn(move || gate.listen(&listener));
+            }
+            // The queue of jobs works without it.
+            Err(e) => tell(Level::Error, &format!("no gate for the AI model at {listen}: {e}")),
+        }
+    }
+
+    fn listen(self: &Arc<Self>, listener: &TcpListener) {
+        for client in listener.incoming() {
+            match client {
+                Ok(client) => {
+                    let gate = self.clone();
+                    // If no thread can be created the client sees a closed connection.
+                    let _ = std::thread::Builder::new().spawn(move || gate.serve(client));
+                }
+                // Such as too many open files: not a reason to use a whole processor.
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    fn serve(&self, client: TcpStream) {
+        let mut client = Client { stream: client, begun: false, told: Instant::now(), silence: SILENCE };
+        if let Err((status, problem)) = self.pass(&mut client) {
+            client.fail(status, &problem);
+        }
+    }
+
+    /// One request and its answer. The connection ends with it.
+    fn pass(&self, client: &mut Client) -> Result<(), (u16, String)> {
+        let limit = Some(Duration::from_secs(30));
+        let _ = client.stream.set_read_timeout(limit);
+        let _ = client.stream.set_write_timeout(limit);
+        let _ = client.stream.set_nodelay(true);
+        let bad = |e: String| (400, e);
+        let (head, mut rest) = read_head(&mut client.stream, &mut || false).map_err(bad)?;
+        let head = Head::read(&head).map_err(bad)?;
+        if head.get("expect").is_some() {
+            let _ = client.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        let body = head.body(&mut rest, &mut client.stream).map_err(bad)?;
+        let path = head.first.split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("");
+        let works = head.first.starts_with("POST ") && WORK.contains(&path.trim_end_matches('/').rsplit('/').next().unwrap_or(""));
+        let streams = works && (has(&body, b"\"stream\":true") || has(&body, b"\"stream\": true"));
+        let turn = if works {
+            let who = who(&client.stream);
+            // If several are given, the largest one counts.
+            let longest = LONGEST.iter().filter_map(|k| number_after(&body, &format!("\"{k}\":"))).max();
+            let turn = self.enter(who, body.len(), longest, &mut || client.waits(streams));
+            // Nobody is there to be told.
+            let Some(turn) = turn else { return Ok(()) };
+            Some(turn)
+        } else {
+            None
+        };
+        self.forward(client, &head, &body, streams, turn.as_ref().map(|t| t.id))
+    }
+
+    fn forward(&self, client: &mut Client, head: &Head, body: &[u8], streams: bool, id: Option<u64>) -> Result<(), (u16, String)> {
+        let far = |e: String| (502, format!("the AI model at {} does not answer: {e}", self.server));
+        let addresses: Vec<SocketAddr> = self.server.to_socket_addrs().map_err(|e| far(e.to_string()))?.collect();
+        let mut error = "no address".to_string();
+        let mut server = None;
+        for address in addresses {
+            match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+                Ok(s) => {
+                    server = Some(s);
+                    break;
+                }
+                Err(e) => error = e.to_string(),
+            }
+        }
+        let mut server = server.ok_or_else(|| far(error))?;
+        let _ = server.set_nodelay(true);
+        let _ = server.set_write_timeout(Some(Duration::from_secs(60)));
+        // So often it is noticed that the client has gone. The model then stops too, since this closes the connection.
+        let _ = server.set_read_timeout(Some(Duration::from_secs(1)));
+        server.write_all(&head.for_server(&self.server, body.len())).and_then(|()| server.write_all(body)).map_err(|e| far(e.to_string()))?;
+
+        // The model says nothing while it reads a long query.
+        let (text, rest) = match read_head(&mut server, &mut || !client.waits(streams)) {
+            Ok(x) => x,
+            Err(_) if gone(&client.stream) => return Ok(()),
+            Err(e) => return Err(far(e)),
+        };
+        let answer = Head::read(&text).map_err(far)?;
+        let good = answer.first.split(' ').nth(1) == Some("200");
+        if streams && good && !client.begun && !client.wait_more() {
+            return Ok(());
+        }
+        // When the client got its first lines already, only the content can follow.
+        let mut chunks = (client.begun && answer.chunked()).then(Chunks::default);
+        let length = answer.get("content-length").and_then(|v| v.parse::<usize>().ok());
+        if !client.begun && client.stream.write_all(&answer.for_client()).is_err() {
+            return Ok(());
+        }
+        let (mut tail, mut error, mut seen) = (Vec::new(), Vec::new(), 0);
+        let mut piece = rest;
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            seen += piece.len();
+            let content = match &mut chunks {
+                Some(c) => c.feed(&piece).map_err(far)?,
+                None => std::mem::take(&mut piece),
+            };
+            if client.begun && !good {
+                error.extend_from_slice(&content);
+            } else if client.stream.write_all(&content).is_err() {
+                return Ok(());
+            }
+            client.told = Instant::now();
+            if let Some(id) = id {
+                // One event of a stream is about one token.
+                let events = content.windows(6).filter(|w| w == b"data: ").count() as u64;
+                if events > 0 {
+                    self.grow(id, events);
+                }
+                tail.extend_from_slice(&content);
+                let old = tail.len().saturating_sub(TAIL);
+                tail.drain(..old);
+            }
+            if chunks.as_ref().is_some_and(|c| c.done) || length.is_some_and(|l| seen >= l) {
+                break;
+            }
+            let n = loop {
+                match server.read(&mut buffer) {
+                    Ok(n) => break n,
+                    Err(e) if quiet(&e) => {
+                        // A comment may only stand between two events.
+                        let between = streams && client.begun && good && (tail.is_empty() || tail.ends_with(b"\n\n"));
+                        if !client.waits(between) {
+                            return Ok(());
+                        }
+                    }
+                    // The client notices that the answer is not complete.
+                    Err(_) => break 0,
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            piece = buffer[..n].to_vec();
+        }
+        if client.begun && !good {
+            return Err((502, String::from_utf8_lossy(&error).into_owned()));
+        }
+        if let Some(tokens) = number_after(&tail, "\"prompt_tokens\":") {
+            self.learn(body.len(), tokens);
+        }
+        Ok(())
+    }
+}
+
+struct Client {
+    stream: TcpStream,
+    /// Whether the first lines of an answer were sent, to keep the client waiting.
+    begun: bool,
+    /// When it last heard something, and after how long it hears something again.
+    told: Instant,
+    silence: Duration,
+}
+
+impl Client {
+    /// Whether it still waits. If it reads a stream it gets a sign of life now and then.
+    fn waits(&mut self, streams: bool) -> bool {
+        !gone(&self.stream) && (!streams || self.told.elapsed() < self.silence || self.wait_more())
+    }
+
+    /// Send a sign of life: a comment, which readers of an event stream skip.
+    fn wait_more(&mut self) -> bool {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        let text = format!("{}: please wait\n\n", if self.begun { "" } else { head });
+        self.begun = true;
+        self.told = Instant::now();
+        self.stream.write_all(text.as_bytes()).is_ok()
+    }
+
+    /// Tell a problem in the form that clients of such models know. `problem` may have that form already.
+    fn fail(&mut self, status: u16, problem: &str) {
+        let known = problem.trim_start().starts_with('{');
+        let text = if known { problem.replace(['\r', '\n'], " ") } else { format!("{{\"error\":{{\"code\":{status},\"message\":\"batchli: {}\"}}}}", escape(problem)) };
+        let all = if self.begun {
+            format!("data: {text}\n\n")
+        } else {
+            let name = if status == 400 { "Bad Request" } else { "Bad Gateway" };
+            format!("HTTP/1.1 {status} {name}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+        };
+        let _ = self.stream.write_all(all.as_bytes());
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn has(text: &[u8], part: &[u8]) -> bool {
+    text.windows(part.len()).any(|w| w == part)
+}
+
+/// The last whole number that follows this key.
+fn number_after(text: &[u8], key: &str) -> Option<u64> {
+    let text = String::from_utf8_lossy(text);
+    let digits: String = text.rsplit_once(key)?.1.trim_start().chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+fn quiet(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
+}
+
+/// Whether the other end has closed the connection.
+fn gone(stream: &TcpStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: the buffer is one valid byte, and the descriptor is open while `stream` lives.
+    unsafe { libc::recv(stream.as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) == 0 }
+}
+
+/// Read up to the empty line. Also returns what came after it. While nothing comes, `stop` may end it.
+fn read_head(stream: &mut TcpStream, stop: &mut dyn FnMut() -> bool) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let (mut all, mut buffer) = (Vec::new(), [0; 1 << 14]);
+    let start = Instant::now();
+    loop {
+        if let Some(end) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = all.split_off(end + 4);
+            return Ok((all, rest));
+        }
+        if all.len() > MAX_HEAD {
+            return Err("the first lines are too long".into());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return Err("the connection was closed".into()),
+            Ok(n) => all.extend_from_slice(&buffer[..n]),
+            // A model may think for long before its first word, a client that asks may not.
+            Err(e) if quiet(&e) && !stop() && start.elapsed() < Duration::from_secs(3600) && stream.read_timeout().ok().flatten() == Some(Duration::from_secs(1)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// The first lines of a request or an answer.
+struct Head {
+    first: String,
+    fields: Vec<(String, String)>,
+}
+
+impl Head {
+    fn read(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "the first lines are not text")?;
+        let mut lines = text.trim_end().split("\r\n");
+        let first = lines.next().unwrap_or("").to_string();
+        if !first.contains("HTTP/1.") {
+            return Err("this is not HTTP/1.1".into());
+        }
+        let field = |l: &str| l.split_once(':').map(|(k, v)| (k.to_string(), v.trim().to_string()));
+        let fields = lines.map(field).collect::<Option<_>>().ok_or("a line has no colon")?;
+        Ok(Head { first, fields })
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    fn chunked(&self) -> bool {
+        self.get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    }
+
+    fn body(&self, rest: &mut Vec<u8>, stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+        let mut buffer = vec![0; 1 << 16];
+        let mut more = |all: &mut Vec<u8>| match stream.read(&mut buffer) {
+            Ok(0) => Err("the request is not complete".to_string()),
+            Ok(n) => {
+                all.extend_from_slice(&buffer[..n]);
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let mut all = Vec::new();
+        if self.chunked() {
+            let mut chunks = Chunks::default();
+            loop {
+                all.extend(chunks.feed(rest)?);
+                rest.clear();
+                if chunks.done {
+                    return Ok(all);
+                }
+                if all.len() > MAX_BODY {
+                    return Err("the request is too long".into());
+                }
+                more(rest)?;
+            }
+        }
+        let length = self.get("content-length").map_or(Ok(0), |v| v.parse::<usize>().map_err(|_| "a bad Content-Length"))?;
+        if length > MAX_BODY {
+            return Err("the request is too long".into());
+        }
+        all.append(rest);
+        while all.len() < length {
+            more(&mut all)?;
+        }
+        all.truncate(length);
+        Ok(all)
+    }
+
+    fn write(&self, without: &[&str], with: &str) -> Vec<u8> {
+        let mut text = format!("{}\r\n", self.first);
+        for (k, v) in self.fields.iter().filter(|(k, _)| !without.iter().any(|w| k.eq_ignore_ascii_case(w))) {
+            text += &format!("{k}: {v}\r\n");
+        }
+        (text + with + "\r\n").into_bytes()
+    }
+
+    /// Without compression, so that the tokens can be counted.
+    fn for_server(&self, server: &str, length: usize) -> Vec<u8> {
+        let own = ["host", "connection", "keep-alive", "content-length", "transfer-encoding", "expect", "accept-encoding"];
+        self.write(&own, &format!("Host: {server}\r\nContent-Length: {length}\r\nConnection: close\r\n"))
+    }
+
+    fn for_client(&self) -> Vec<u8> {
+        self.write(&["connection", "keep-alive"], "Connection: close\r\n")
+    }
+}
+
+/// Takes the content out of a chunked transfer.
+#[derive(Default)]
+struct Chunks {
+    line: Vec<u8>,
+    left: usize,
+    /// The line end after the content of a chunk.
+    ending: bool,
+    last: bool,
+    done: bool,
+}
+
+impl Chunks {
+    fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() && !self.done {
+            if self.left > 0 {
+                let n = self.left.min(bytes.len());
+                out.extend_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+                self.left -= n;
+                self.ending = self.left == 0;
+                continue;
+            }
+            let (byte, rest) = (bytes[0], &bytes[1..]);
+            bytes = rest;
+            if byte != b'\n' {
+                self.line.push(byte);
+                if self.line.len() > MAX_HEAD {
+                    return Err("a bad chunk".into());
+                }
+                continue;
+            }
+            let line = std::mem::take(&mut self.line);
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim();
+            if std::mem::take(&mut self.ending) {
+                continue;
+            }
+            if self.last {
+                // Lines may follow the last chunk, up to an empty one.
+                self.done = line.is_empty();
+                continue;
+            }
+            self.left = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).map_err(|_| "a bad chunk")?;
+            self.last = self.left == 0;
+        }
+        Ok(out)
+    }
+}
+
+/// Find out who asks, from the process at the other end. Then agent programs need not tell it.
+fn who(stream: &TcpStream) -> Who {
+    let unknown = || Who { project: "/".into(), submitter: "agent:unknown".into(), ..Who::default() };
+    let (Ok(peer), Ok(own)) = (stream.peer_addr(), stream.local_addr()) else { return unknown() };
+    let Some(pid) = ["/proc/net/tcp", "/proc/net/tcp6"].iter().find_map(|table| {
+        let text = std::fs::read_to_string(table).ok()?;
+        owner(inode(&text, peer.port(), own.port())?)
+    }) else {
+        return unknown();
+    };
+    let terminal = [0, 2].iter().any(|fd| {
+        std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).is_ok_and(|p| p.starts_with("/dev/pts") || p.starts_with("/dev/tty"))
+    });
+    // Some programs start others without their variables, so those of the parents count too.
+    let mut above = pid;
+    let mut variables = HashMap::new();
+    for _ in 0..30 {
+        let text = std::fs::read(format!("/proc/{above}/environ")).unwrap_or_default();
+        for line in text.split(|b| *b == 0) {
+            if let Some((k, v)) = String::from_utf8_lossy(line).split_once('=') {
+                variables.entry(k.to_string()).or_insert(v.to_string());
+            }
+        }
+        let known = ["BATCHLI_SUBMITTER", "CLAUDE_CODE_SESSION_ID"].iter().any(|k| variables.contains_key(*k));
+        match parent(above) {
+            Some(p) if p > 1 && !known => above = p,
+            _ => break,
+        }
+    }
+    let get = |key: &str| variables.get(key).cloned();
+    let folder = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_else(|_| "/".into());
+    // A job may work in any folder. It asks for the project and the run that it belongs to.
+    let run = get("BATCHLI_JOB").map(|job| job.split('/').next().unwrap_or("").to_string());
+    let project = run.as_ref().and_then(|_| get("BATCHLI_PROJECT")).unwrap_or_else(|| project_of(Path::new(&folder)).display().to_string());
+    // The lines of `batchli status` are separated by spaces.
+    let word = |s: String| s.replace(|c: char| c.is_whitespace() || c.is_control(), "_");
+    Who { pid, project: word(project), submitter: submitter(&get, terminal), run: word(run.unwrap_or_default()) }
+}
+
+/// The number of the socket between these ports, in a table such as /proc/net/tcp.
+fn inode(table: &str, from: u16, to: u16) -> Option<u64> {
+    let port = |address: &str| address.rsplit_once(':').and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
+    table.lines().skip(1).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        (port(f.get(1)?) == Some(from) && port(f.get(2)?) == Some(to)).then(|| f.get(9)?.parse().ok()).flatten()
+    })
+}
+
+/// The process that has this socket.
+fn owner(inode: u64) -> Option<i32> {
+    let name = format!("socket:[{inode}]");
+    let pids = std::fs::read_dir("/proc").ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+    let has = |pid: &i32| {
+        let files = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
+        files.into_iter().any(|f| std::fs::read_link(f.path()).is_ok_and(|l| l.as_os_str() == name.as_str()))
+    };
+    // The newest processes first: an agent program has often just started.
+    let mut pids: Vec<i32> = pids.collect();
+    pids.sort_unstable_by(|a, b| b.cmp(a));
+    pids.into_iter().find(|p| has(p))
+}
+
+fn parent(pid: i32) -> Option<i32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name before the last bracket may contain anything.
+    text.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    fn gate(queries: u32, context: u64, server: &str) -> Arc<Gate> {
+        let mut c = Config::for_computer(100 << 30, 32, 0);
+        (c.ai_queries, c.ai_context, c.ai_server) = (queries, context, server.to_string());
+        Gate::new(&c)
+    }
+    fn until(what: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !what() {
+            assert!(start.elapsed() < Duration::from_secs(10), "it did not happen");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Ask in a thread. It tells its name when it has its turn, and ends when the returned sender is dropped.
+    fn ask(gate: &Arc<Gate>, by: &str, run: &str, tokens: u64, name: usize, told: &Sender<usize>) -> Sender<()> {
+        let (end, wait) = channel::<()>();
+        let (g, told) = (gate.clone(), told.clone());
+        let who = Who { pid: 1, project: "/p".into(), submitter: by.into(), run: run.into() };
+        let before = gate.counts();
+        std::thread::spawn(move || {
+            let _turn = g.enter(who, (tokens as f64 * BYTES_PER_TOKEN) as usize, Some(4096), &mut || true).unwrap();
+            told.send(name).unwrap();
+            let _ = wait.recv();
+        });
+        until(|| gate.counts().0 + gate.counts().1 > before.0 + before.1);
+        end
+    }
+    fn next(got: &Receiver<usize>) -> usize {
+        got.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    #[test]
+    fn a_long_review_does_not_hold_up_others() {
+        let g = gate(1, 0, "x:1");
+        let (told, got) = channel();
+        let all = [("agent:1", "review"), ("agent:1", "review"), ("agent:1", "review"), ("agent:2", ""), ("human", "")];
+        let mut ends: Vec<Option<Sender<()>>> = all.iter().enumerate().map(|(i, (by, run))| Some(ask(&g, by, run, 1, i, &told))).collect();
+        assert_eq!(g.counts(), (1, 4));
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            let i = next(&got);
+            order.push(i);
+            assert_eq!(g.counts().0, 1);
+            ends[i] = None;
+        }
+        assert_eq!(order, [0, 4, 3, 1, 2]);
+        until(|| g.counts() == (0, 0));
+    }
+
+    #[test]
+    fn the_context_of_all_together_is_limited() {
+        let g = gate(8, 30_000, "x:1");
+        let (told, got) = channel();
+        // Alone, even one that is too large may try.
+        let large = ask(&g, "agent:1", "", 50_000, 0, &told);
+        assert_eq!(next(&got), 0);
+        let a = ask(&g, "agent:1", "", 10_000, 1, &told);
+        assert!(got.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(large);
+        assert_eq!(next(&got), 1);
+        // 14096 and 14096 fit, another 5096 do not.
+        let b = ask(&g, "agent:2", "", 10_000, 2, &told);
+        assert_eq!(next(&got), 2);
+        let _c = ask(&g, "agent:3", "", 1000, 3, &told);
+        assert_eq!(g.counts(), (2, 1));
+        drop((a, b));
+        assert_eq!(next(&got), 3);
+    }
+
+    #[test]
+    fn a_query_reserves_the_longest_answer_that_it_allows() {
+        let q = |longest, answer| Query { id: 1, who: Who::default(), since: 0.0, prompt: 1000, longest, answer };
+        assert_eq!(q(Some(500), 0).context(9000), 1500);
+        assert_eq!(q(Some(500), 700).context(9000), 1700);
+        assert_eq!(q(Some(99_999), 0).context(9000), 9000);
+        assert_eq!(q(None, 0).context(9000), 9000);
+        assert_eq!((q(None, 7).context(0), q(Some(500), 7).context(0)), (1007, 1007));
+    }
+
+    #[test]
+    fn who_goes_away_loses_the_turn() {
+        let g = gate(1, 0, "x:1");
+        let first = g.enter(Who::default(), 1, None, &mut || true).unwrap();
+        assert!(g.enter(Who::default(), 1, None, &mut || false).is_none());
+        assert_eq!(g.counts(), (1, 0));
+        drop(first);
+        assert_eq!(g.counts(), (0, 0));
+    }
+
+    #[test]
+    fn chunks_in_any_pieces() {
+        let text = b"4\r\nab\r\n\r\n5;x=y\r\ncdefg\r\n0\r\nMore: 1\r\n\r\n";
+        for size in 1..text.len() {
+            let mut c = Chunks::default();
+            let out: Vec<u8> = text.chunks(size).flat_map(|p| c.feed(p).unwrap()).collect();
+            assert_eq!((out.as_slice(), c.done), (b"ab\r\ncdefg".as_slice(), true), "{size}");
+        }
+        assert!(Chunks::default().feed(b"zz\r\n").is_err());
+    }
+
+    /// A model that answers each connection with this text, and returns what it was sent.
+    fn model(answer: &'static str) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (sender, got) = channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (head, mut rest) = read_head(&mut s, &mut || false).unwrap();
+                let body = Head::read(&head).unwrap().body(&mut rest, &mut s).unwrap();
+                let _ = sender.send(String::from_utf8(head).unwrap() + std::str::from_utf8(&body).unwrap());
+                s.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        (address, got)
+    }
+    fn through(g: &Arc<Gate>, begun: bool, request: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut near = Client { stream: listener.accept().unwrap().0, begun: false, told: Instant::now(), silence: Duration::ZERO };
+        client.write_all(request.as_bytes()).unwrap();
+        if begun {
+            assert!(near.wait_more());
+        }
+        if let Err((status, e)) = g.pass(&mut near) {
+            near.fail(status, &e);
+        }
+        drop(near);
+        let mut text = String::new();
+        client.read_to_string(&mut text).unwrap();
+        text
+    }
+    const ASK: &str = "POST /v1/chat/completions HTTP/1.1\r\nHost: here\r\nAuthorization: Bearer k\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+    const TOLD: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"prompt_tokens\": 1000}\r\n\n\r\n0\r\n\r\n";
+
+    #[test]
+    fn a_query_passes_with_its_key() {
+        let (address, got) = model(TOLD);
+        let g = gate(1, 0, &address);
+        let answer = through(&g, false, ASK);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with("\r\n0\r\n\r\n"), "{answer}");
+        let sent = got.recv().unwrap();
+        assert!(sent.contains("Authorization: Bearer k\r\n") && sent.contains(&format!("Host: {address}\r\n")), "{sent}");
+        assert!(sent.contains("Content-Length: 2\r\n") && sent.ends_with("\r\n\r\n{}") && !sent.contains("chunked"), "{sent}");
+        assert!(g.lock().bytes_per_token < BYTES_PER_TOKEN);
+        assert_eq!(g.counts(), (0, 0));
+    }
+
+    #[test]
+    fn who_had_to_wait_gets_only_the_content() {
+        let g = gate(1, 0, &model(TOLD).0);
+        let answer = through(&g, true, ASK);
+        assert_eq!(answer.matches("HTTP/1.1").count(), 1);
+        assert!(answer.ends_with(": please wait\n\ndata: {\"prompt_tokens\": 1000}\r\n\n"), "{answer}");
+        let refusal = "HTTP/1.1 401 No\r\nContent-Length: 24\r\n\r\n{\"error\":\n{\"code\": 401}}";
+        let answer = through(&gate(1, 0, &model(refusal).0), true, ASK);
+        assert!(answer.ends_with("\n\ndata: {\"error\": {\"code\": 401}}\n\n"), "{answer}");
+    }
+
+    #[test]
+    fn a_long_silence_of_the_model_is_bridged() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let g = gate(1, 0, &listener.local_addr().unwrap().to_string());
+        std::thread::spawn(move || {
+            let mut s = listener.accept().unwrap().0;
+            read_head(&mut s, &mut || false).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\ndata: 1\n\n").unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            s.write_all(b"data: 2").unwrap();
+            // Nothing may be put into an event.
+            std::thread::sleep(Duration::from_millis(1500));
+            s.write_all(b"3\n\n").unwrap();
+        });
+        let ask = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"stream\":true}";
+        let answer = through(&g, false, ask);
+        let wait = ": please wait\n\n";
+        assert!(answer.ends_with(&format!("\r\n\r\n{wait}data: 1\n\n{wait}data: 23\n\n")), "{answer}");
+    }
+
+    #[test]
+    fn problems_are_told() {
+        // Nothing listens at this port.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let answer = through(&gate(1, 0, &port.to_string()), false, ASK);
+        assert!(answer.starts_with("HTTP/1.1 502") && answer.contains("does not answer"), "{answer}");
+        assert!(through(&gate(1, 0, "x:1"), false, "nonsense\r\n\r\n").starts_with("HTTP/1.1 400"));
+        assert_eq!(escape("a\"b\\\n"), "a\\\"b\\\\ ");
+    }
+
+    #[test]
+    fn the_process_at_the_other_end_is_known() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let w = who(&listener.accept().unwrap().0);
+        assert_eq!(w.pid, std::process::id() as i32);
+        assert!(!w.project.is_empty() && !w.submitter.is_empty());
+        assert_eq!(parent(w.pid), Some(std::os::unix::process::parent_id() as i32));
+    }
+
+    #[test]
+    fn the_lines_for_status() {
+        assert_eq!(gate(1, 0, "").describe(0.0), []);
+        let g = gate(3, 9000, "x:1");
+        let who = Who { pid: 7, project: "/p".into(), submitter: "agent:1".into(), run: "review".into() };
+        let _turn = g.enter(who, 300, Some(4096), &mut || true).unwrap();
+        let lines = g.describe(computer::now() + 5.0);
+        assert_eq!(lines[0], ("ai".into(), "running=1 waiting=0 context=4196 queries=3 context_limit=9000".into()));
+        assert_eq!(lines[1], ("query".into(), "7 project=/p state=running seconds=5 context=4196 run=review by=agent:1".into()));
+    }
+}

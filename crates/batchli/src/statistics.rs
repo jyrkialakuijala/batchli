@@ -36,6 +36,8 @@ pub struct Moment<'a> {
     /// CPU time in seconds that jobs have used since the last moment.
     pub cpu: f64,
     pub waiting: &'a BTreeMap<u64, Reason>,
+    /// Queries at the AI model that run, and that wait.
+    pub ai: (usize, usize),
 }
 
 /// How one job used memory while it was observed.
@@ -73,6 +75,9 @@ struct Sums {
     memory_used: f64,
     cpus_granted: f64,
     cpu: f64,
+    ai: (f64, f64),
+    /// Seconds in which at least one query ran.
+    ai_busy: f64,
     waits: BTreeMap<(u64, &'static str), f64>,
 }
 
@@ -128,7 +133,9 @@ impl Statistics {
             .with("first_memory", c.first_memory)
             .with("other_job_memory", c.other_job_memory)
             .with("patience", c.patience)
-            .with("tentative", u8::from(c.tentative));
+            .with("tentative", u8::from(c.tentative))
+            .with("ai_queries", c.ai_queries)
+            .with("ai_context", c.ai_context);
         let m = c.shares.iter().fold(m, |m, (folder, share)| m.with("share", format!("{share} {folder}")));
         self.log.add(Level::Info, &m, now);
     }
@@ -172,11 +179,13 @@ impl Statistics {
             s.memory_used += m.memory_used as f64 * step;
             s.cpus_granted += f64::from(m.cpus_granted) * step;
             s.cpu += m.cpu;
+            s.ai = (s.ai.0 + m.ai.0 as f64 * step, s.ai.1 + m.ai.1 as f64 * step);
+            s.ai_busy += if m.ai.0 > 0 { step } else { 0.0 };
             for (run, reason) in m.waiting {
                 *s.waits.entry((*run, word(*reason))).or_insert(0.0) += step;
             }
         }
-        let idle = self.sums.jobs == 0.0 && self.sums.waits.is_empty();
+        let idle = self.sums.jobs == 0.0 && self.sums.waits.is_empty() && self.sums.ai == (0.0, 0.0);
         if self.sums.seconds >= if idle { PERIOD_IDLE } else { PERIOD } {
             self.write(m.disk_free, now);
         }
@@ -186,7 +195,7 @@ impl Statistics {
         let s = std::mem::take(&mut self.sums);
         let mean = |sum: f64| (sum / s.seconds) as u64;
         let number = |sum: f64| format!("{:.2}", sum / s.seconds);
-        let mut m = Message::new("computer")
+        let m = Message::new("computer")
             .with("seconds", format!("{:.1}", s.seconds))
             .with("memory_available", mean(s.memory_available))
             .with("memory_available_least", self.least_available)
@@ -197,6 +206,10 @@ impl Statistics {
             .with("memory_used", mean(s.memory_used))
             .with("cpus_granted", number(s.cpus_granted))
             .with("cpus_used", number(s.cpu));
+        let mut m = m;
+        if s.ai != (0.0, 0.0) {
+            m = m.with("ai_running", number(s.ai.0)).with("ai_waiting", number(s.ai.1)).with("ai_busy", format!("{:.1}", s.ai_busy));
+        }
         let load = computer::load();
         if let Some((since, old)) = self.load.replace((now, load)) {
             let rate = |new: Option<f64>, old: Option<f64>| Some(format!("{:.3}", ((new? - old?) / (now - since).max(1.0)).max(0.0)));
@@ -230,7 +243,7 @@ mod tests {
     }
     fn moment(waiting: &BTreeMap<u64, Reason>, jobs: usize) -> Moment<'_> {
         let (memory_granted, memory_used) = (100 * jobs as u64, 50 * jobs as u64);
-        Moment { memory_available: 1000, disk_free: 7, jobs, tentative: 0, memory_granted, memory_used, cpus_granted: 2, cpu: 0.25, waiting }
+        Moment { memory_available: 1000, disk_free: 7, jobs, tentative: 0, memory_granted, memory_used, cpus_granted: 2, cpu: 0.25, waiting, ai: (jobs, jobs.min(1)) }
     }
 
     #[test]
@@ -247,6 +260,7 @@ mod tests {
         assert_eq!(all.len(), 1);
         let get = |k: &str| all[0].get(k).unwrap();
         assert_eq!((get("seconds"), get("jobs"), get("memory_granted"), get("memory_used")), ("60.0", "1.50", "150", "75"));
+        assert_eq!((get("ai_running"), get("ai_waiting"), get("ai_busy")), ("1.50", "1.00", "60.0"));
         assert_eq!((get("cpus_used"), get("wait"), get("memory_available_least")), ("1.00", "3 cpus 30", "1000"));
     }
 
