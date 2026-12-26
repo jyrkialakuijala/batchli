@@ -205,7 +205,11 @@ pub fn status(state: &State, waiting: &BTreeMap<u64, Reason>, now: f64) -> Messa
         line += &format!(" by={}", run.submitter);
         m.push("run", line);
     }
-    let next = if m.fields.is_empty() { "nothing waits or runs" } else { "batchli results NAME" };
+    // A name belongs to its project, and this list shows all projects.
+    let next = match state.active().next() {
+        Some(run) => format!("cd {} && batchli results {}", crate::items::quote(&run.project), run.name),
+        None => "nothing waits or runs".into(),
+    };
     m.push("next", next);
     m
 }
@@ -423,6 +427,7 @@ mod tests {
         let lines: Vec<_> = m.all("run").collect();
         assert_eq!(lines.len(), 1, "finished runs are not listed");
         assert!(lines[0].starts_with("y project=/p state=waiting done=0/4 running=0") && lines[0].contains("waiting_for=cpus"));
+        assert_eq!(m.get("next"), Some("cd /p && batchli results y"));
     }
 
     #[test]

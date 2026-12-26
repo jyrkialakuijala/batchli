@@ -22,7 +22,7 @@ use batchli_core::items::{check_name, Item, MAX_ITEMS};
 use batchli_core::message::Message;
 use batchli_core::outcome::{classify, push_end, signal_name, Cause, Evidence};
 use batchli_core::report::Reports;
-use batchli_core::schedule::{cap, Config, Measured, Reason, Scheduler};
+use batchli_core::schedule::{cap, Config, Measured, Reason, Scheduler, Start};
 use batchli_core::state::{Run, State};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -269,7 +269,10 @@ impl<L: Launcher> Service<L> {
         written?;
 
         let measured = self.measured(room);
-        let decision = self.scheduler.decide(&self.state, &self.config, &measured, now);
+        let mut decision = self.scheduler.decide(&self.state, &self.config, &measured, now);
+        if !self.watch(&decision.start, now) {
+            decision.start.retain(|s| !s.tentative);
+        }
         self.waiting = decision.waiting;
         self.count(room, now);
         let mut events = Vec::new();
@@ -278,7 +281,6 @@ impl<L: Launcher> Service<L> {
             events.push(Event::Started { run: s.run, item: s.item, attempt, time: now, cap: s.cap, boot: self.boot.clone(), tentative: s.tentative });
         }
         self.record(&events)?;
-        self.watch(now);
         let (mut launches, mut failed) = (Vec::new(), Vec::new());
         for s in &decision.start {
             self.cleaned.remove(&s.run);
@@ -491,19 +493,24 @@ impl<L: Launcher> Service<L> {
         }
     }
 
-    /// Let the guard watch all tentative jobs, also those that start now. Without it there are no more of them.
-    fn watch(&mut self, now: f64) {
+    /// Let the guard watch all tentative jobs, also those that are about to start. Returns whether it does: without it none
+    /// may start.
+    fn watch(&mut self, starts: &[Start], now: f64) -> bool {
         let mut jobs: Vec<(f64, Key, u32)> = Vec::new();
         for r in self.state.active() {
             jobs.extend(r.running().filter_map(|i| r.attempt(i).filter(|a| a.tentative).map(|a| (a.started, (r.id, i), a.number))));
         }
+        let next = |s: &Start| self.state.runs[&s.run].entries[s.item as usize].attempts + 1;
+        jobs.extend(starts.iter().filter(|s| s.tentative).map(|s| (now, (s.run, s.item), next(s))));
         jobs.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
         let leaves = |key: &Key| self.ending.contains_key(key) || self.unwritten.contains_key(key);
         let jobs: Vec<(Key, String, bool)> = jobs.into_iter().map(|(_, k, n)| (k, self.unit(k.0, k.1, n), leaves(&k))).collect();
-        if !self.launcher.watch(&jobs) && self.config.tentative {
+        let watched = self.launcher.watch(&jobs);
+        if !watched && self.config.tentative {
             self.config.tentative = false;
             self.log.trouble(Level::Error, "nobody watches the memory: no more tentative jobs until the service is restarted", now);
         }
+        watched
     }
 
     /// End tentative jobs as soon as the others need the memory that was granted to them.
@@ -2188,6 +2195,21 @@ mod tests {
         b.ask(run_with("small3", "agent:1", &["8"], Limits { cpus: 1, ..Limits::default() }).with("arg", "true"));
         b.tick();
         assert_eq!(b.running().len(), 3);
+    }
+
+    #[test]
+    fn a_guard_that_fails_just_now_lets_nothing_start_unwatched() {
+        let (mut b, _, tentative) = lent();
+        b.end(&tentative, End { record: Some(Record { exit: Some(0), peak: G, ..Record::default() }), ..End::default() });
+        b.tick();
+        b.ask(run_with("small3", "agent:1", &["8"], Limits { cpus: 1, ..Limits::default() }).with("arg", "true"));
+        // The round that would start it is the first one that finds nobody watching.
+        b.fake.0.borrow_mut().blind = true;
+        b.tick();
+        assert_eq!(b.fake.0.borrow().watched.len(), 1, "it was chosen");
+        assert_eq!(b.running().len(), 2, "but it did not start");
+        b.finish_all();
+        assert!(b.fake.0.borrow().started.last().is_some_and(|l| !l.tentative), "it runs once there is room in the pool");
     }
 
     #[test]
