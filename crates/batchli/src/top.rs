@@ -71,6 +71,9 @@ struct View {
     offset: u64,
     uses: HashMap<Key, Use>,
     told: HashMap<u64, Told>,
+    /// What the service tells about the AI model, and its queries.
+    ai: Option<String>,
+    queries: Vec<String>,
     problem: Option<String>,
     now: f64,
     total: f64,
@@ -124,6 +127,8 @@ impl View {
     /// The reply lists the unfinished runs in the order of `State::active`. Something may have changed in between.
     fn read_status(&mut self, reply: &Message) {
         self.told.clear();
+        self.ai = reply.get("ai").map(str::to_string);
+        self.queries = reply.all("query").map(str::to_string).collect();
         let lines: Vec<&str> = reply.all("run").collect();
         let mut from = 0;
         for run in self.state.active() {
@@ -167,6 +172,8 @@ impl View {
         let status = ask(&Message::new("status")).map(|m| self.read_status(&m));
         if status.is_err() {
             self.told.clear();
+            self.ai = None;
+            self.queries.clear();
         }
         self.problem = status.and(journal).err();
     }
@@ -204,6 +211,11 @@ fn ask(m: &Message) -> Result<Message, String> {
     stream.set_read_timeout(Some(Duration::from_secs(3))).map_err(wrong)?;
     stream.write_all(m.encode().as_bytes()).map_err(wrong)?;
     receive(&stream).map_err(|e| format!("the service does not answer ({e})"))
+}
+
+/// The value of ` key=value` in a line of words.
+fn word_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split(' ').find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
 }
 
 fn tell(line: &str) -> Told {
@@ -461,9 +473,30 @@ impl View {
             line.add(&text, "", width.saturating_sub(line.width));
             head.push(line.text);
         }
+        if let Some(ai) = &self.ai {
+            let number = |key: &str| word_of(ai, key).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let (running, places) = (number("running"), number("queries"));
+            let mut line = Line::new(colours);
+            line.add("AI model", "", width);
+            line.to(9);
+            line.bar(running / places.max(1.0), 0.0, bar.min(width.saturating_sub(9)), "");
+            line.to(line.width + 2);
+            let of = |limit: f64, text: String| if limit > 0.0 { format!(" of {text}") } else { String::new() };
+            let thousand = |key: &str| format!("{:.0}k", number(key) / 1000.0);
+            let mut text = format!("{running}{} queries, {} waiting", of(places, places.to_string()), number("waiting"));
+            text += &format!(", {}{} tokens of context", thousand("context"), of(number("context_limit"), thousand("context_limit")));
+            line.add(&text, "", width.saturating_sub(line.width));
+            head.push(line.text);
+        }
         head.push(String::new());
 
         let (mut body, mut rows) = (Vec::new(), Vec::new());
+        for s in &self.queries {
+            body.push(self.query(s, width, colours));
+        }
+        if !self.queries.is_empty() {
+            body.push(String::new());
+        }
         for r in runs {
             rows.push((r.id, body.len(), 2));
             body.extend(self.unfinished(r, config, width, colours, chosen == Some(r.id)));
@@ -480,6 +513,25 @@ impl View {
             body.push(self.ended(r, width, colours, chosen == Some(r.id)));
         }
         Picture { head, body, rows }
+    }
+
+    /// One query to the AI model: what it does, for how long, for which run or project, and who asked.
+    fn query(&self, told: &str, width: usize, colours: bool) -> String {
+        let get = |key: &str| word_of(told, key).unwrap_or("");
+        let project = get("project");
+        let last = project.rsplit('/').next().unwrap_or("");
+        let running = get("state") == "running";
+        let mut line = Line::new(colours);
+        line.add(if running { "▶ " } else { "· " }, self.colour(project), width);
+        line.add(if get("run").is_empty() { last } else { get("run") }, BOLD, width.saturating_sub(line.width).min(30));
+        if !get("run").is_empty() {
+            line.add(&format!("  {last}"), SOFT, width.saturating_sub(line.width));
+        }
+        let time = seconds(get("seconds").parse().unwrap_or(0.0));
+        let what = if running { format!("  AI query for {time} s") } else { format!("  waits for the AI model for {time} s") };
+        line.add(&what, "", width.saturating_sub(line.width));
+        line.add(&format!("  {}", get("by")), SOFT, width.saturating_sub(line.width));
+        line.text
     }
 
     /// The name and project of a run, in so many columns.
@@ -935,6 +987,19 @@ mod tests {
         assert_eq!(bar(0.5, 0.2), "█████▒▒···");
         assert_eq!(bar(0.99, 0.01), "█████████▒");
         assert_eq!(bar(2.0, 1.0), "█████████▒");
+    }
+
+    #[test]
+    fn queries_to_the_ai_model_are_shown() {
+        let mut v = view();
+        assert!(!all(v.picture(&config(), 100, false, None)).contains("AI"));
+        let status = Message::new("status").with("ai", "running=1 waiting=1 context=14200 queries=8 context_limit=131072");
+        let status = status.with("query", "7 project=/p/one state=running seconds=65 run=review by=agent:1");
+        v.read_status(&status.with("query", "8 project=/p/two state=waiting seconds=5 by=human"));
+        let text = all(v.picture(&config(), 100, false, None));
+        for part in ["1 of 8 queries, 1 waiting, 14k of 131k tokens of context", "▶ review  one  AI query for 65 s", "· two  waits for the AI model for 5.0 s"] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
     }
 
     #[test]

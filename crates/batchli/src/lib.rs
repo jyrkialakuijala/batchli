@@ -4,6 +4,7 @@ pub mod clean;
 pub mod client;
 pub mod computer;
 pub mod files;
+pub mod gate;
 pub mod guard;
 pub mod job;
 pub mod journal;

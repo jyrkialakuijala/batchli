@@ -15,3 +15,9 @@
 # other_job_memory=40G   # the largest job of projects without a share of their own
 # Whether further jobs may start in memory that others were granted but do not use. They end first when it is needed.
 # tentative=1
+
+# The gate before an AI model on another computer. See "An AI model with a queue of its own" in README.md.
+# ai_server=http://192.168.1.20:9931   # the model; without it there is no gate
+# ai_listen=127.0.0.1:9931             # give agent programs this address instead of the model's
+# ai_queries=1                         # how many queries the model gets at once; 0 means no limit
+# ai_context=131072                    # tokens of context that they may have together; without it, no limit

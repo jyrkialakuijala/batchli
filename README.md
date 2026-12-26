@@ -125,6 +125,44 @@ systemctl --user enable --now batchli-relay.socket
 batchli-relay link                                   # prints the address, which works on this computer only
 ```
 
+## An AI model with a queue of its own
+
+A local AI model serves only a few queries at once, and stands idle in between. Batchli can be the gate before it:
+
+```
+# in ~/.config/batchli/config
+ai_server=http://192.168.1.20:9931    # the model, such as llama-server on another computer
+ai_queries=8                          # how many queries it gets at once
+ai_context=131072                     # how many tokens of context they may have together
+```
+
+Then give agent programs the address `http://127.0.0.1:9931` (or that of `ai_listen=`) instead of the model's. In the Pi
+harness that is `/login llama.cpp`. Everything else stays as it is, also the key, which only passes through.
+
+People and agents run such programs themselves, with all they can do. An agent can lead sub-experts, continue and fork their
+sessions, and see every step: [CLIENT.md](CLIENT.md) has examples. Batchli limits only the queries:
+
+- **A session takes room only while the model answers it**, not while it thinks what to ask, runs a tool or waits for you.
+- **A query waits when there are too many, or too much context together.** It counts with its own length and the longest answer
+  that it allows (`max_tokens`), or with everything if it sets no limit. Its length in tokens is estimated from its bytes, and
+  the estimate learns from the numbers that the model reports.
+- **Everybody gets a turn.** Turns go around between the runs of the queue and those who ask directly, people first, so a
+  review with a hundred questions does not hold up a single one. Who asks is seen from the process at the other end.
+- **Who waits gets a sign of life** every 15 seconds, also while the model reads a long query, if the answer is a stream.
+  Otherwise programs would give up.
+
+This queue and the one for computations do not wait for each other. `batchli status` and `batchli-top` show the queries.
+A restart of the service cuts the answers that are on their way; agent programs usually ask again.
+
+`ai/batchli-review FOLDER` puts a review of a project with [Lenses](https://github.com/jyrkialakuijala/lenses) into the
+queue, on this model. Several of them in the queue keep the model busy.
+
+Find out how much the model really serves at once: with too high numbers, the queries wait there instead, where nobody gets a
+turn. For `llama-server` it is the number after `--parallel`. The safest is a fixed part of its context for each, with
+`--no-kv-unified` and `--ctx-size` for all together: then a query that grows too long ends only itself, and `ai_context` is not
+needed. If they share one context and it is full, all of them may fail. `ai_context` prevents that only as far as its estimates
+are right and nobody goes around the gate.
+
 ## Compiling on another computer
 
 `remote/remote-cargo build --release` compiles a Rust project on another Ubuntu computer over SSH and copies the programs

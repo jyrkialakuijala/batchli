@@ -41,6 +41,23 @@ fn set(config: &mut Config, line: &str) -> Result<(), String> {
             config.reserve_disk = parse_bytes(value)?;
             config.danger_disk = config.reserve_disk / 4;
         }
+        "ai_server" => {
+            let server = value.strip_prefix("http://").unwrap_or(value).trim_end_matches('/');
+            if server.contains('/') || !server.contains(':') {
+                return Err("write ai_server=http://HOST:PORT".into());
+            }
+            config.ai_server = server.to_string();
+        }
+        "ai_listen" => {
+            // Whoever reaches this address can use the model as far as its key allows.
+            let address: std::net::SocketAddr = value.parse().map_err(|_| "write ai_listen=127.0.0.1:PORT")?;
+            if !address.ip().is_loopback() {
+                return Err("ai_listen must be an address of this computer only, such as 127.0.0.1:9931".into());
+            }
+            config.ai_listen = value.to_string();
+        }
+        "ai_queries" => config.ai_queries = whole()?,
+        "ai_context" => config.ai_context = u64::from(whole()?),
         "log_limit" => config.log_limit = parse_bytes(value)?.max(1 << 20),
         "keep_failed_output" => config.keep_failed_output = parse_seconds(value)?,
         "keep_logs" => config.keep_logs = parse_seconds(value)?,
@@ -76,12 +93,13 @@ mod tests {
 
     #[test]
     fn settings_are_read() {
-        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\ntentative=0\nreserve_disk=1G\nlog_limit=2M\nkeep_logs=2d\nkeep_failed_output=90";
+        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\ntentative=0\nreserve_disk=1G\nlog_limit=2M\nkeep_logs=2d\nkeep_failed_output=90\nai_server=http://box:80/\nai_queries=8\nai_context=131072\nai_listen=127.0.0.1:81";
         let c = read(text, base()).unwrap();
         assert_eq!((c.pool_memory, c.pool_cpus, c.gpus, c.reserve_disk), (50 << 30, 20, 0, 1 << 30));
         assert!(base().tentative && !c.tentative);
         assert_eq!((c.danger_disk, c.log_limit), (1 << 28, 2 << 20));
         assert_eq!((c.keep_logs, c.keep_failed_output), (172_800.0, 90.0));
+        assert_eq!((c.ai_server.as_str(), c.ai_listen.as_str(), c.ai_queries, c.ai_context), ("box:80", "127.0.0.1:81", 8, 131_072));
         assert_eq!(c.shares, [("/a/b".to_string(), 80.0), ("/c d".to_string(), 5.5)]);
     }
 
@@ -95,6 +113,8 @@ mod tests {
             ("share=0 /a", "share"),
             ("share=90 relative", "/path"),
             ("share=60 /a\nshare=50 /b", "110"),
+            ("ai_server=https://box:80", "http://"),
+            ("ai_listen=0.0.0.0:80", "this computer only"),
             ("pool_cpus=0", "empty"),
             ("pool_memory=much", "size"),
         ] {

@@ -82,7 +82,7 @@ struct Caller {
 }
 
 /// The nearest folder above that is a repository, or the directory itself.
-fn project_of(directory: &Path) -> PathBuf {
+pub fn project_of(directory: &Path) -> PathBuf {
     directory.ancestors().find(|d| d.join(".git").exists()).unwrap_or(directory).to_path_buf()
 }
 

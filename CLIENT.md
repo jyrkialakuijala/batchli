@@ -20,6 +20,8 @@ batchli results NAME                                    # results so far, compar
 | Repeat failed items | `retry NAME --failed` |
 | Fix a bug, keep finished items | `update NAME --program ./prog`, then `retry NAME --failed` if some failed |
 | Compare a new version on the same items | `rerun NAME --program ./prog2` |
+| Ask the local AI model | `pi`, as below. Not a job, and Batchli limits its queries |
+| Have a project reviewed | `batchli-review FOLDER`: Lenses on the local AI model. Returns at once; then `wait review-FOLDER`, `logs review-FOLDER` |
 | Start after another | `run --after NAME ...` |
 | Free disk space | `delete NAME --old`: the files of all but the newest version. `delete NAME`: of all. Results stay |
 | Limit | `--timeout 10m` for each item, `-j 4` |
@@ -34,6 +36,21 @@ In your program, for one item:
 batchli report score=0.91              # any key=number; or print "@batchli score=0.91" on stderr
 cp picture.png "$BATCHLI_OUTPUT_DIR/"  # kept only if the program exits with 0
 ```
+
+Sub-experts on the local AI model are Pi sessions of your own. Start `pi` yourself, outside the queue, with all it can do:
+
+```
+pi -p --session-id expert-1 --tools read,grep,find,ls 'Can two jobs in src/queue.rs get the same place?' < /dev/null
+pi -p --session-id expert-1 'Show the lines that prove it.' < /dev/null           # goes on, and remembers everything
+pi -p --fork expert-1 --session-id expert-2 'Now argue the opposite.' < /dev/null # a copy; expert-1 stays as it was
+```
+
+- Have as many sessions as you like. Each query to the model waits by itself until there is room, and an idle session takes
+  none. `status` shows the queries. A slow answer is often a waiting one, so do not start it again.
+- Send one question at a time to a session. Sessions belong to the current folder and stay on the disk.
+- `--mode json` prints every step, also the calls of tools. `--mode rpc` drives a session with commands on its input.
+- With `-p`, close the input as above, or `pi` waits for its end.
+- Without `--tools` a session can also change files and run commands. It is a small model: check what it says.
 
 What you cannot guess:
 

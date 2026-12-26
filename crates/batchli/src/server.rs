@@ -167,6 +167,7 @@ fn run() -> Result<(), String> {
     let mut service = Service::open(&root, config, launcher, &computer::boot()?, program.parent().map(Path::to_path_buf))?;
 
     let version = env!("CARGO_PKG_VERSION");
+    service.ai.open(&service.config.ai_listen);
     let started = service.started(version, computer::now());
     tell(Level::Info, &started.encode_line().replace('\t', " "));
 

@@ -49,6 +49,12 @@ pub struct Config {
     pub pause: f64,
     /// Whether jobs may start in memory that was granted to others who do not use it.
     pub tentative: bool,
+    /// Host and port of an AI model outside this computer, and the address here where its queries are taken.
+    pub ai_server: String,
+    pub ai_listen: String,
+    /// How many queries it gets at once, and how many tokens of context they may have together. No limit if 0.
+    pub ai_queries: u32,
+    pub ai_context: u64,
 }
 
 impl Config {
@@ -73,6 +79,10 @@ impl Config {
             danger_memory: memory / 25,
             pause: 60.0,
             tentative: true,
+            ai_server: String::new(),
+            ai_listen: "127.0.0.1:9931".into(),
+            ai_queries: 1,
+            ai_context: 0,
         }
     }
 
