@@ -1,7 +1,7 @@
 //! Everything that touches control groups is behind `Launcher`. The real one asks the user's systemd manager.
 
 use crate::alive;
-use crate::computer::{cpu_seconds, needed_memory};
+use crate::computer::{cpu_seconds, held_memory, needed_memory};
 use crate::guard::{Guard, Shot, Watched};
 use crate::job::Record;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -25,6 +25,8 @@ pub struct Launch {
     /// The folder of the attempt, which contains the order.
     pub folder: PathBuf,
     pub cap: u64,
+    /// Above this use the kernel slows it down, until `limit` decides.
+    pub brake: Option<u64>,
     pub timeout: Option<f64>,
     /// If the kernel must choose among the jobs, it takes this one.
     pub tentative: bool,
@@ -32,10 +34,19 @@ pub struct Launch {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Observation {
-    Running { memory: u64, cpu: f64 },
+    /// `held` also counts what a program has locked, but nothing that the kernel can take back.
+    Running { memory: u64, held: u64, cpu: f64 },
     Ended(End),
     /// systemd did not answer, which says nothing about the job.
     Unknown(String),
+}
+
+/// New limits for a running job. Without a brake it runs at full speed up to its cap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limit {
+    pub unit: String,
+    pub cap: u64,
+    pub brake: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -50,6 +61,8 @@ pub trait Launcher {
     /// Start all of these, and tell for each whether it worked.
     fn start(&mut self, launches: &[Launch]) -> Vec<Result<(), String>>;
     fn observe(&mut self, unit: &str, folder: &Path) -> Observation;
+    /// Change the limits of running jobs, and tell for each whether it worked.
+    fn limit(&mut self, limits: &[Limit]) -> Vec<Result<(), String>>;
     /// Ask it to end, and kill it after `GRACE`.
     fn stop(&mut self, unit: &str) -> Result<(), String>;
     fn kill(&mut self, unit: &str) -> Result<(), String>;
@@ -171,6 +184,9 @@ impl Systemd {
         words.push(format!("--slice={}", self.slice));
         let mut set = |p: String| words.extend(["-p".to_string(), p]);
         set(format!("MemoryMax={}", launch.cap));
+        if let Some(brake) = launch.brake {
+            set(format!("MemoryHigh={brake}"));
+        }
         for p in ["MemorySwapMax=0", "OOMPolicy=kill", "TasksMax=4096", "KillMode=control-group"] {
             set(p.into());
         }
@@ -215,7 +231,8 @@ impl Launcher for Systemd {
             let stat = self.group(unit).and_then(|g| Some((g.clone(), std::fs::read_to_string(g.join("memory.stat")).ok()?)));
             if let Some((group, stat)) = stat {
                 let cpu = std::fs::read_to_string(group.join("cpu.stat")).unwrap_or_default();
-                return Observation::Running { memory: needed_memory(&stat), cpu: cpu_seconds(&cpu) };
+                let current = std::fs::read_to_string(group.join("memory.current")).unwrap_or_default();
+                return Observation::Running { memory: needed_memory(&stat), held: held_memory(&current, &stat), cpu: cpu_seconds(&cpu) };
             }
         }
         // It did not end well, or its group is gone: ask why.
@@ -228,12 +245,21 @@ impl Launcher for Systemd {
         // whether memory or time was the reason.
         let state = property(&text, "ActiveState");
         if matches!(state, "active" | "activating") || (record.is_none() && state == "deactivating") {
-            return Observation::Running { memory: 0, cpu: 0.0 };
+            return Observation::Running { memory: 0, held: 0, cpu: 0.0 };
         }
         let result = property(&text, "Result");
         // The record may have been written since the first look.
         let record = Record::read(folder);
         Observation::Ended(End { record, memory_kill: result == "oom-kill", timed_out: result == "timeout" })
+    }
+
+    fn limit(&mut self, limits: &[Limit]) -> Vec<Result<(), String>> {
+        // Through systemd, which would otherwise restore its own numbers some time later.
+        in_parallel(limits, STARTERS, |l| {
+            let brake = l.brake.map_or("infinity".to_string(), |b| b.to_string());
+            let (max, high) = (format!("MemoryMax={}", l.cap), format!("MemoryHigh={brake}"));
+            call("systemctl", &["--user", "set-property", "--runtime", &l.unit, &max, &high]).map(drop)
+        })
     }
 
     fn stop(&mut self, unit: &str) -> Result<(), String> {
@@ -287,9 +313,9 @@ mod tests {
     #[test]
     fn every_job_has_a_hard_cap_and_no_swap() {
         let systemd = Systemd::new("/x/batchlid".into(), "batchli.slice");
-        let mut launch = Launch { unit: "u.service".into(), folder: "/a b/$x".into(), cap: 123, timeout: None, tentative: false };
+        let mut launch = Launch { unit: "u.service".into(), folder: "/a b/$x".into(), cap: 123, brake: Some(110), timeout: None, tentative: false };
         let words = systemd.words(&launch);
-        for p in ["MemoryMax=123", "MemorySwapMax=0", "OOMPolicy=kill", "LogLevelMax=notice", "--expand-environment=no", "--slice=batchli.slice"] {
+        for p in ["MemoryMax=123", "MemoryHigh=110", "MemorySwapMax=0", "OOMPolicy=kill", "LogLevelMax=notice", "--expand-environment=no", "--slice=batchli.slice"] {
             assert!(words.iter().any(|w| w == p), "{p}");
         }
         assert_eq!(words[words.len() - 4..], ["--", "/x/batchlid", "job", "/a b/$x"]);

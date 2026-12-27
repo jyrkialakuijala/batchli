@@ -54,7 +54,8 @@ pi -p --fork expert-1 --session-id expert-2 'Now argue the opposite.' < /dev/nul
 
 What you cannot guess:
 
-- **Memory is learned.** Leave out `--mem` and `-j` unless you know better. An item killed for memory is retried with more.
+- **Memory is learned.** Leave out `--mem` and `-j` unless you know better. A job that needs more gets it while it runs, if
+  there is any. An item killed for memory is retried with more.
 - **An item may run twice.** Write only to `$BATCHLI_OUTPUT_DIR`, never to a shared file. A single command is not repeated
   unless you give `--retries N`.
 - **Your call may end; the work goes on.** The same command again attaches to the running work, it does not start a copy.

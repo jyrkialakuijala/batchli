@@ -180,12 +180,17 @@ A shortage of memory should end jobs, not the queue:
 
 - **Every job has its own cap, and no swap.** The kernel ends only the job that exceeds its cap. If the job may be
   restarted, it returns to the queue with a larger cap.
+- **A job that needs more gets more while it runs,** if there is memory. A little below its cap the kernel slows it down,
+  which leaves the service seconds to raise the cap, even if eight threads take memory at full speed. The new part comes
+  from the pool, or is lent like the memory of tentative jobs. Without free memory the job goes on to its old cap. In
+  20 replays of the first two and a half recorded days, this cut the work lost to kills for memory from 73000 s to 440 s. The replay
+  assumes that the kernel always holds a job in time. `raise_caps=0` in the settings turns it off.
 - **Unused memory is lent.** Most jobs need less than their cap, so further ones may start *tentatively* in what the others
   do not use, and even use more than `pool_memory`, while `least_free_memory` (10 % of the computer) stays free. A thread
   of its own watches this up to 200 times each second and ends the youngest tentative jobs first, long before memory runs out.
   They return to the queue and then wait for a place of their own. Only items that can be repeated and are not known to
   take more than an hour start this way. `tentative=0` in the settings turns it off.
-- **All jobs together have a cap**, and the guaranteed ones fit in `pool_memory`. Only tentative jobs may exceed it, up to
+- **All jobs together have a cap**, and the guaranteed ones fit in `pool_memory`. Only lent memory may exceed it, up to
   what leaves `least_free_memory`. The kernel enforces this, and the service runs outside their group.
 - **The service watches the free memory.** No job starts unless `reserve_memory` stays free. Below 4 % of the
   computer's memory (or half of `least_free_memory`, if that is less), it ends restartable jobs one at a time and puts them

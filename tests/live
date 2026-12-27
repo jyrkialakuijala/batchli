@@ -29,7 +29,7 @@ ENV.update(BATCHLI_ROOT=ROOT + "/state", BATCHLI_SOCKET=ROOT + "/socket", BATCHL
            BATCHLI_SLICE=SLICE, BATCHLI_SUBMITTER="agent:test")
 with socket.create_server(("127.0.0.1", 0)) as free:
     GATE = "http://127.0.0.1:%d" % free.getsockname()[1]
-HOG = "x = bytearray(300 << 20); print('fits')"
+HOG = "x = bytearray(%d << 20); print('fits')"
 
 
 def batchli(*words, code=0, env=None, timeout=60, cwd=None):
@@ -68,11 +68,21 @@ def single_command():
 
 
 def memory_cap():
-    done = batchli("run", "--name", "hog", "--mem", "100M", "python3", "-c", HOG, code=1)
+    """More than the whole pool, which no project may use."""
+    done = batchli("run", "--name", "hog", "--mem", "100M", "python3", "-c", HOG % 2000, code=1)
     assert "memory cap" in done.stderr, done.stderr
-    batchli("run", "--name", "hogs", "--mem", "100M", "python3 -c \"%s\" # {}" % HOG, ":::", "a")
-    got = batchli("wait", "hogs", "--timeout", "50").fields
-    assert (got["state"], got["retried_with_more_memory"]) == ("done", "1"), got
+    logs = batchli("logs", "hog").stdout
+    assert "cannot_raise_cap" in logs, logs
+
+
+def raised_cap():
+    """The kernel slows them down until they have more memory, so nothing is repeated."""
+    batchli("run", "--name", "grows", "--mem", "100M", "python3 -c \"%s\" # {}" % (HOG % 300), ":::", "a", "b")
+    got = batchli("wait", "grows", "--timeout", "50").fields
+    rows = [line.split("\t") for line in open(got["rows"])][1:]
+    assert got["state"] == "done" and [row[3] for row in rows] == ["1", "1"], (got, rows)
+    logs = batchli("logs", "grows", "a").stdout
+    assert "raise_cap" in logs, logs
 
 
 def time_limit():
@@ -263,7 +273,7 @@ def main():
     failed, process = 0, None
     try:
         process = service()
-        parts = [items_and_results, single_command, memory_cap, time_limit, children_end_with_their_job, stop_and_kill, environment,
+        parts = [items_and_results, single_command, memory_cap, raised_cap, time_limit, children_end_with_their_job, stop_and_kill, environment,
                  no_work_from_inside_a_job, ctrl_c,
                  long_log, delete, quiet_system_journal, ai_gate]
         chosen = sys.argv[1:]

@@ -57,6 +57,8 @@ pub enum Event {
     Extended { run: u64, by: String, items: Vec<Vec<String>>, time: f64 },
     /// `tentative`: in memory that was granted to others, who did not use it. It is the first to go when they do.
     Started { run: u64, item: u32, attempt: u32, time: f64, cap: u64, boot: String, tentative: bool },
+    /// A running job got a larger cap. `lent`: the part of it that is not in the pool, as all of a tentative job's cap.
+    Raised { run: u64, item: u32, attempt: u32, time: f64, cap: u64, lent: u64 },
     Ended(Box<Ended>),
     /// Stopped (can be resumed) or killed (for good).
     Held { run: u64, kill: bool, by: String, reason: String, time: f64 },
@@ -136,6 +138,7 @@ impl Event {
             Event::Ended(e) => e.run,
             Event::Extended { run, .. }
             | Event::Started { run, .. }
+            | Event::Raised { run, .. }
             | Event::Held { run, .. }
             | Event::Resumed { run, .. }
             | Event::Retried { run, .. }
@@ -172,6 +175,10 @@ impl Event {
                 let mut m = m.with("time", time).with("cap", cap).with("boot", boot);
                 m.push_some("tentative", tentative.then_some(1));
                 m
+            }
+            Event::Raised { run, item, attempt, time, cap, lent } => {
+                let m = Message::new("raised").with("run", run).with("index", item).with("attempt", attempt);
+                m.with("time", time).with("cap", cap).with("lent", lent)
             }
             Event::Ended(e) => {
                 let mut m = Message::new("ended").with("run", e.run).with("index", e.item).with("attempt", e.attempt);
@@ -240,6 +247,14 @@ impl Event {
                 cap: m.number("cap")?,
                 boot: text(m, "boot")?,
                 tentative: m.get("tentative") == Some("1"),
+            },
+            "raised" => Event::Raised {
+                run,
+                time,
+                item: m.number("index")?,
+                attempt: m.number("attempt")?,
+                cap: m.number("cap")?,
+                lent: m.number("lent")?,
             },
             "ended" => Event::Ended(Box::new(Ended {
                 run,
@@ -335,6 +350,7 @@ mod tests {
         for event in [
             Event::Extended { run: 1, by: "agent:2".into(), items: vec![vec!["x".into()]], time: 2.0 },
             Event::Started { run: 1, item: 2, attempt: 3, time: 4.5, cap: 5, boot: "b".into(), tentative: false },
+            Event::Raised { run: 1, item: 2, attempt: 3, time: 4.5, cap: 50, lent: 7 },
             Event::Ended(Box::new(Ended {
                 run: 1,
                 item: 2,

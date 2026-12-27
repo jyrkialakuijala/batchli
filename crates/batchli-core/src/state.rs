@@ -25,8 +25,19 @@ pub struct Attempt {
     pub boot: String,
     /// The program version it started with: an update does not change what already runs.
     pub hash: Option<String>,
-    /// Its cap is not a part of the pool.
+    /// It started outside the pool.
     pub tentative: bool,
+    /// The part of its cap that is not in the pool. If there is any, the job ends when others need the memory.
+    pub lent: u64,
+    /// The cap that it started with.
+    pub first_cap: u64,
+}
+
+impl Attempt {
+    /// The part of the pool that it holds.
+    pub fn granted(&self) -> u64 {
+        self.cap.saturating_sub(self.lent)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +284,12 @@ impl State {
                     return Err(format!("item {item} of run {id} cannot start attempt {attempt}"));
                 }
             }
+            Event::Raised { item, attempt, cap, lent, .. } => {
+                let now = run.attempt(*item).filter(|a| a.number == *attempt);
+                if now.is_none_or(|a| *cap < a.cap || lent > cap) {
+                    return Err(format!("the cap of attempt {attempt} of item {item} of run {id} cannot become {cap}"));
+                }
+            }
             Event::Ended(e) => {
                 if run.attempt(e.item).map(|a| a.number) != Some(e.attempt) {
                     return Err(format!("attempt {} of item {} of run {id} is not running", e.attempt, e.item));
@@ -305,7 +322,14 @@ impl State {
                             boot: boot.clone(),
                             hash: run.hash.clone(),
                             tentative: *tentative,
+                            lent: if *tentative { *cap } else { 0 },
+                            first_cap: *cap,
                         });
+                    }
+                    Event::Raised { item, cap, lent, .. } => {
+                        if let Status::Running(a) = &mut run.entries[*item as usize].status {
+                            (a.cap, a.lent) = (*cap, *lent);
+                        }
                     }
                     Event::Held { kill, by, reason, time, .. } => {
                         run.promoted = None;
@@ -397,6 +421,8 @@ impl State {
         let restartable = run.restartable();
         let estimate = self.history.entry(run.history_key()).or_default();
         let cap = run.attempt(e.item).map_or(0, |a| a.cap);
+        // It has shown that it needs more than its first cap.
+        let raised = run.attempt(e.item).filter(|a| a.cap > a.first_cap).map(|a| a.cap);
         let hash = run.attempt(e.item).and_then(|a| a.hash.clone());
         match e.cause {
             Cause::Ok => {
@@ -442,7 +468,7 @@ impl State {
             }
             Next::Again { cap } => {
                 entry.status = Status::Waiting;
-                entry.cap = cap.or(entry.cap);
+                entry.cap = cap.or(raised).or(entry.cap);
                 run.waiting.insert((rank(&entry.item.key), e.item));
             }
             Next::Failed(cause) => {
@@ -535,6 +561,27 @@ mod tests {
 
     fn held(run: u64, kill: bool) -> Event {
         Event::Held { run, kill, by: "human".into(), reason: "r".into(), time: 1.0 }
+    }
+
+    #[test]
+    fn a_raised_cap_counts_and_is_kept_for_the_next_attempt() {
+        for cause in [Cause::NeedsRoom, Cause::Lost, Cause::MemoryCap] {
+            let mut s = State::default();
+            let sub = submission(&s, "/p", "x", 1);
+            let id = submit(&mut s, sub);
+            start(&mut s, id, 0, G);
+            let raise = |attempt, cap, lent| Event::Raised { run: id, item: 0, attempt, time: 1.0, cap, lent };
+            for wrong in [raise(2, 2 * G, 0), raise(1, G / 2, 0), raise(1, 2 * G, 3 * G)] {
+                assert!(s.apply(&wrong).is_err(), "{wrong:?}");
+            }
+            s.apply(&raise(1, 5 * G, G)).unwrap();
+            let a = s.runs[&id].attempt(0).unwrap();
+            assert_eq!((a.cap, a.granted(), a.first_cap, a.tentative), (5 * G, 4 * G, G, false));
+            end(&mut s, id, 0, cause);
+            let next = if cause == Cause::MemoryCap { 10 * G } else { 5 * G };
+            assert_eq!(s.runs[&id].entries[0].cap, Some(next));
+            assert!(s.apply(&raise(1, 9 * G, 0)).is_err(), "it does not run");
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::job::Order;
 use crate::journal::Journal;
 use crate::guard::Shot;
 use crate::gate::Gate;
-use crate::launcher::{End, Launch, Launcher, Observation};
+use crate::launcher::{End, Launch, Launcher, Limit, Observation};
 use crate::log::{Level, Log};
 use crate::programs;
 use crate::secrets;
@@ -22,7 +22,7 @@ use batchli_core::items::{check_name, Item, MAX_ITEMS};
 use batchli_core::message::Message;
 use batchli_core::outcome::{classify, push_end, signal_name, Cause, Evidence};
 use batchli_core::report::Reports;
-use batchli_core::schedule::{cap, Config, Measured, Reason, Scheduler, Start};
+use batchli_core::schedule::{brake, cap, pressed, Config, Measured, Reason, Scheduler, Start};
 use batchli_core::state::{Run, State};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -34,6 +34,8 @@ type Key = (u64, u32);
 #[derive(Clone, Copy, Debug, Default)]
 struct Use {
     memory: u64,
+    /// What the kernel cannot take back, for the brake.
+    held: u64,
     peak: u64,
     cpu: f64,
     profile: Profile,
@@ -76,6 +78,10 @@ pub struct Service<L: Launcher> {
     shots: Vec<Shot>,
     told: HashSet<Key>,
     used: HashMap<Key, Use>,
+    /// Jobs whose cap could not be raised: they run without a brake up to it.
+    released: HashSet<Key>,
+    /// Jobs whose new limits are not in force yet, and how often that failed.
+    unset: BTreeMap<Key, u32>,
     waiting: BTreeMap<u64, Reason>,
     log: Log,
     statistics: Statistics,
@@ -163,6 +169,9 @@ impl<L: Launcher> Service<L> {
             log.trouble(Level::Error, notice, crate::computer::now());
         }
         let ai = Gate::new(&config);
+        // An earlier service may have ended between the journal and the kernel.
+        let raised = |r: &Run, i: u32| r.attempt(i).is_some_and(|a| a.cap > a.first_cap);
+        let unset = state.active().flat_map(|r| r.running().filter(|i| raised(r, *i)).map(|i| ((r.id, i), 0))).collect();
         Ok(Service {
             state,
             config,
@@ -177,6 +186,8 @@ impl<L: Launcher> Service<L> {
             ending: HashMap::new(),
             told: HashSet::new(),
             used: HashMap::new(),
+            released: HashSet::new(),
+            unset,
             waiting: BTreeMap::new(),
             log,
             statistics: Statistics::open(root),
@@ -259,6 +270,7 @@ impl<L: Launcher> Service<L> {
         self.count_shots(now);
         self.retreat(room, now);
         self.relieve_memory(room, now);
+        self.raise_caps(room, now);
         secrets::clean(&self.root, |id| self.state.runs.get(&id).is_some_and(|r| !r.secrets.is_empty() && r.unfinished()));
         if room.disk_free >= self.config.reserve_disk {
             if let Err(e) = self.journal.set_aside() {
@@ -322,7 +334,7 @@ impl<L: Launcher> Service<L> {
             for attempt in run.running().filter_map(|i| run.attempt(i)) {
                 m.jobs += 1;
                 m.tentative += usize::from(attempt.tentative);
-                m.memory_granted += if attempt.tentative { 0 } else { attempt.cap };
+                m.memory_granted += attempt.granted();
                 m.cpus_granted += run.limits.cpus;
             }
         }
@@ -493,12 +505,12 @@ impl<L: Launcher> Service<L> {
         }
     }
 
-    /// Let the guard watch all tentative jobs, also those that are about to start. Returns whether it does: without it none
+    /// Let the guard watch all jobs in lent memory, also those that are about to start. Returns whether it does: without it none
     /// may start.
     fn watch(&mut self, starts: &[Start], now: f64) -> bool {
         let mut jobs: Vec<(f64, Key, u32)> = Vec::new();
         for r in self.state.active() {
-            jobs.extend(r.running().filter_map(|i| r.attempt(i).filter(|a| a.tentative).map(|a| (a.started, (r.id, i), a.number))));
+            jobs.extend(r.running().filter_map(|i| r.attempt(i).filter(|a| a.lent > 0).map(|a| (a.started, (r.id, i), a.number))));
         }
         let next = |s: &Start| self.state.runs[&s.run].entries[s.item as usize].attempts + 1;
         jobs.extend(starts.iter().filter(|s| s.tentative).map(|s| (now, (s.run, s.item), next(s))));
@@ -529,6 +541,74 @@ impl<L: Launcher> Service<L> {
             match self.unit_of(key).and_then(|u| self.launcher.kill(&u)) {
                 Ok(()) => drop(self.ending.insert(key, Cause::NeedsRoom)),
                 Err(e) => self.log.trouble(Level::Error, &e, now),
+            }
+        }
+    }
+
+    /// Give jobs at their brake a larger cap, or take the brake off: then they end at their cap, or finish below it. A
+    /// brake that stays on would only make them slow.
+    fn raise_caps(&mut self, room: Room, now: f64) {
+        self.released.retain(|k| self.used.contains_key(k));
+        self.unset.retain(|k, _| self.used.contains_key(k));
+        if !self.config.raise_caps {
+            return;
+        }
+        let at_brake = |(k, u): (&Key, &Use)| {
+            let run = self.state.runs.get(&k.0)?;
+            let new = run.hold.is_none() && self.can_end(*k) && !self.unset.contains_key(k);
+            (new && pressed(u.held, run.attempt(k.1)?.cap)).then_some(*k)
+        };
+        let mut jobs: Vec<Key> = self.used.iter().filter_map(at_brake).collect();
+        jobs.sort_unstable();
+        let raises = if jobs.is_empty() { Vec::new() } else { self.scheduler.raise(&self.state, &self.config, &self.measured(room), &jobs, now) };
+        for r in raises {
+            let key = (r.run, r.item);
+            let Some(a) = self.state.runs[&r.run].attempt(r.item).cloned() else { continue };
+            let event = Event::Raised { run: r.run, item: r.item, attempt: a.number, time: now, cap: r.cap, lent: r.lent };
+            // What the journal does not know must not happen. The job may still end below its old cap.
+            if let Err(e) = self.record(&[event]) {
+                self.log.trouble(Level::Error, &e, now);
+                break;
+            }
+            jobs.retain(|k| *k != key);
+            self.released.remove(&key);
+            self.unset.insert(key, 0);
+            let line = self.about("raise_cap", key).with("from", a.cap).with("cap", r.cap).with("lent", r.lent);
+            let line = line.with("used", self.used[&key].held).with("memory_available", room.memory_available);
+            self.note(r.run, Level::Info, &line, now);
+        }
+        for key in jobs {
+            if self.released.insert(key) {
+                self.unset.insert(key, 0);
+                let cap = self.state.runs[&key.0].attempt(key.1).map_or(0, |a| a.cap);
+                let line = self.about("cannot_raise_cap", key).with("cap", cap).with("used", self.used[&key].held);
+                let line = line.with("memory_available", room.memory_available);
+                self.note(key.0, Level::Info, &line, now);
+            }
+        }
+        self.set_limits(now);
+    }
+
+    fn set_limits(&mut self, now: f64) {
+        let limit = |key: &Key| {
+            let cap = self.state.runs.get(&key.0)?.attempt(key.1)?.cap;
+            let brake = (!self.released.contains(key)).then(|| brake(cap));
+            Some((*key, Limit { unit: self.unit_of(*key).ok()?, cap, brake }))
+        };
+        let (keys, limits): (Vec<Key>, Vec<Limit>) = self.unset.keys().filter(|k| self.can_end(**k)).filter_map(limit).unzip();
+        if limits.is_empty() {
+            return;
+        }
+        for (key, result) in keys.into_iter().zip(self.launcher.limit(&limits)) {
+            let Err(e) = result else {
+                self.unset.remove(&key);
+                continue;
+            };
+            // The first time, the job may just have ended.
+            let failures = self.unset.entry(key).or_insert(0);
+            *failures += 1;
+            if *failures > 1 {
+                self.log.trouble(Level::Error, &e, now);
             }
         }
     }
@@ -614,14 +694,14 @@ impl<L: Launcher> Service<L> {
                 End { record: crate::job::Record::read(&folder), ..End::default() }
             } else {
                 match self.launcher.observe(&unit, &folder) {
-                    Observation::Running { memory, cpu } => {
+                    Observation::Running { memory, held, cpu } => {
                         let elapsed = now - attempt.started;
                         // What a job used before this service saw it was used at another time.
                         let first = Use { cpu: if elapsed > ADOPTED { cpu } else { 0.0 }, ..Use::default() };
                         let u = self.used.entry(key).or_insert(first);
                         self.cpu += (cpu - u.cpu).max(0.0);
                         u.profile.add(memory, elapsed);
-                        *u = Use { memory, peak: u.peak.max(memory), cpu: u.cpu.max(cpu), ..*u };
+                        *u = Use { memory, held, peak: u.peak.max(memory), cpu: u.cpu.max(cpu), ..*u };
                         continue;
                     }
                     Observation::Unknown(e) => {
@@ -687,7 +767,10 @@ impl<L: Launcher> Service<L> {
         let ours = self.ending.get(&(run.id, item)).copied().or(run.hold.as_ref().map(|_| Cause::OnRequest));
         // The kernel was faster than this service, or the job reached its own cap. Its next attempt, which is not
         // tentative, will show which: nothing is learned from this one.
-        let ours = ours.or((attempt.tentative && end.memory_kill).then_some(Cause::NeedsRoom));
+        // One with a lent part was at its own cap if it was seen near it.
+        let peak = used.peak.max(record.peak);
+        let unclear = attempt.tentative || (attempt.lent > 0 && peak < brake(attempt.cap) / 10 * 9);
+        let ours = ours.or((unclear && end.memory_kill).then_some(Cause::NeedsRoom));
         let mut cause = classify(&Evidence {
             exit: record.exit,
             memory_kill: end.memory_kill,
@@ -730,7 +813,7 @@ impl<L: Launcher> Service<L> {
             cause,
             code: record.exit.or(record.signal.map(|s| 128 + s)),
             signal,
-            peak: used.peak.max(record.peak).min(attempt.cap),
+            peak: peak.min(attempt.cap),
             elapsed: (ended - attempt.started).max(0.0),
             cpu: used.cpu.max(record.cpu),
             progress: ["done", "checkpoint"].iter().any(|k| reports.protocol.contains_key(*k)),
@@ -839,7 +922,7 @@ impl<L: Launcher> Service<L> {
         let wake = Some(wake::path(&self.root));
         let order = Order { directory: run.directory.clone().into(), command, environment, secrets, wake };
         write_whole(&folder.join("order"), order.encode().as_bytes(), false)?;
-        Ok(Launch { unit: self.unit(run.id, item, attempt), folder, cap, timeout: run.limits.timeout, tentative })
+        Ok(Launch { unit: self.unit(run.id, item, attempt), folder, cap, brake: self.config.raise_caps.then(|| brake(cap)), timeout: run.limits.timeout, tentative })
     }
 
     fn not_started(&mut self, run: u64, item: u32, problem: &str, now: f64) -> Result<(), String> {
@@ -1451,6 +1534,9 @@ mod tests {
         shots: Vec<Shot>,
         /// Nobody watches the memory.
         blind: bool,
+        limits: Vec<Limit>,
+        /// Limits cannot be changed.
+        rigid: bool,
     }
     #[derive(Clone, Default)]
     struct Fake(Rc<RefCell<World>>);
@@ -1472,10 +1558,19 @@ mod tests {
             match w.ended.get(unit) {
                 Some(end) => Observation::Ended(end.clone()),
                 None if w.started.iter().any(|l| l.unit == unit) => {
-                    Observation::Running { memory: w.memory.get(unit).copied().unwrap_or(0), cpu: 1.0 }
+                    let memory = w.memory.get(unit).copied().unwrap_or(0);
+                    Observation::Running { memory, held: memory, cpu: 1.0 }
                 }
                 None => Observation::Ended(End::default()),
             }
+        }
+        fn limit(&mut self, limits: &[Limit]) -> Vec<Result<(), String>> {
+            let mut w = self.0.borrow_mut();
+            if w.rigid {
+                return limits.iter().map(|_| Err("it is rigid".into())).collect();
+            }
+            w.limits.extend_from_slice(limits);
+            limits.iter().map(|_| Ok(())).collect()
         }
         fn stop(&mut self, unit: &str) -> Result<(), String> {
             self.0.borrow_mut().stopped.push(unit.into());
@@ -2037,6 +2132,129 @@ mod tests {
         b.tick();
         assert_eq!(b.running()[0].cap, 2 * G);
         assert!(b.running()[0].unit.ends_with("-a2.service"));
+    }
+
+    impl Bench {
+        fn uses(&self, l: &Launch, memory: u64) {
+            self.fake.0.borrow_mut().memory.insert(l.unit.clone(), memory);
+        }
+        /// The limits that were set since the last call: cap and brake in GiB.
+        fn limits(&self) -> Vec<(u64, Option<f64>)> {
+            let gib = |b: u64| b as f64 / G as f64;
+            std::mem::take(&mut self.fake.0.borrow_mut().limits).iter().map(|l| (l.cap / G, l.brake.map(gib))).collect()
+        }
+        /// One job with a cap of 10 GiB that has reached its brake.
+        fn at_the_brake() -> (Bench, Launch) {
+            let mut b = Bench::new();
+            b.service.config.first_memory = 10 * G;
+            b.ask(run("x", &["a"]));
+            b.tick();
+            let l = b.running().remove(0);
+            assert_eq!((l.cap, l.brake), (10 * G, Some(9 * G)));
+            b.uses(&l, 8 * G);
+            b.tick();
+            assert_eq!(b.limits(), []);
+            b.uses(&l, 9 * G);
+            (b, l)
+        }
+    }
+
+    #[test]
+    fn a_job_at_its_brake_gets_a_larger_cap() {
+        let (mut b, l) = Bench::at_the_brake();
+        b.tick();
+        assert_eq!(b.limits(), [(20, Some(18.0))]);
+        b.tick();
+        assert_eq!(b.limits(), [], "once");
+        assert!(b.run_log(1).contains("raise_cap"), "{}", b.run_log(1));
+        b.uses(&l, 18 * G);
+        b.tick();
+        assert_eq!(b.limits(), [(40, Some(38.0))], "again");
+        // A service that was restarted knows the cap, and sets it once more: it may not have come so far.
+        b.restart("boot1");
+        b.tick();
+        assert_eq!(b.limits(), [(40, Some(38.0))]);
+        let record = Record { exit: Some(0), peak: 30 * G, ..Record::default() };
+        b.end(&l, End { record: Some(record), ..End::default() });
+        b.tick();
+        assert!(b.journal().contains(&format!("peak={}", 30 * G)));
+        assert_eq!(b.killed(), 0);
+    }
+
+    #[test]
+    fn without_memory_the_brake_is_taken_off() {
+        let (mut b, l) = Bench::at_the_brake();
+        let short = Room { memory_available: 11 * G, ..ROOM };
+        (0..3).for_each(|_| b.tick_with(short).unwrap());
+        assert_eq!(b.limits(), [(10, None)], "once");
+        assert_eq!(b.log().matches("cannot_raise_cap").count(), 1);
+        b.tick();
+        assert_eq!(b.limits(), [(20, Some(18.0))], "there is memory now, and it still runs");
+        b.uses(&l, 18 * G);
+        (0..2).for_each(|_| b.tick_with(short).unwrap());
+        assert_eq!(b.limits(), [(20, None)]);
+        b.end(&l, End { memory_kill: true, ..End::default() });
+        b.tick();
+        assert!(b.journal().contains("cause=memory_cap"));
+        assert_eq!(b.running()[0].cap, 40 * G);
+    }
+
+    #[test]
+    fn a_full_journal_does_not_leave_the_brake_on() {
+        let (mut b, _) = Bench::at_the_brake();
+        b.break_journal();
+        let _ = b.tick_with(ROOM);
+        assert_eq!(b.limits(), [(10, None)]);
+        b.service.journal.fail(false);
+        b.tick();
+        assert_eq!(b.limits(), [(20, Some(18.0))]);
+    }
+
+    #[test]
+    fn limits_that_could_not_be_set_are_set_later() {
+        let (mut b, _) = Bench::at_the_brake();
+        b.fake.0.borrow_mut().rigid = true;
+        b.tick();
+        assert!(!b.log().contains("it is rigid"), "it may just have ended");
+        b.tick();
+        assert!(b.log().contains("it is rigid"));
+        b.fake.0.borrow_mut().rigid = false;
+        b.tick();
+        b.tick();
+        assert_eq!((b.limits(), b.journal().matches("\traised\t").count()), (vec![(20, Some(18.0))], 1));
+    }
+
+    #[test]
+    fn a_job_in_lent_memory_is_watched_and_runs_again() {
+        let (mut b, l) = Bench::at_the_brake();
+        b.service.config.pool_memory = 10 * G;
+        b.service.config.other_job_memory = 70 * G;
+        b.service.config.shares.clear();
+        b.tick();
+        assert_eq!(b.limits(), [(10, None)], "its project may not use more than the pool");
+        b.service.config.pool_memory = 70 * G;
+        b.service.config.reserve_memory = 95 * G;
+        b.tick();
+        assert_eq!(b.fake.0.borrow().watched, [((1, 0), l.unit.clone(), false)]);
+        assert!(b.journal().contains(&format!("lent={}", 10 * G)), "{}", b.journal());
+        // The kernel ended it far below its cap: that says nothing about its need.
+        b.end(&l, End { memory_kill: true, ..End::default() });
+        b.service.config.reserve_memory = 10 * G;
+        b.tick();
+        assert!(b.journal().contains("cause=needs_room"));
+        assert_eq!((b.running()[0].cap, b.running()[0].tentative), (20 * G, false));
+    }
+
+    #[test]
+    fn raised_caps_can_be_turned_off() {
+        let mut b = Bench::new();
+        b.service.config.raise_caps = false;
+        b.ask(run("x", &["a"]));
+        b.tick();
+        assert_eq!(b.running()[0].brake, None);
+        b.uses(&b.running()[0], G);
+        b.tick();
+        assert_eq!(b.limits(), []);
     }
 
     #[test]

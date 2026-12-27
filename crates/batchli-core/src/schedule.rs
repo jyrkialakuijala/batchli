@@ -1,8 +1,8 @@
 //! Which item starts next, with which cap, and which job ends first when the computer is short of memory.
 
 use crate::arguments::Limits;
-use crate::outcome::Cause;
-use crate::state::{Run, State};
+use crate::outcome::{larger_cap, Cause};
+use crate::state::{Attempt, Run, State};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
@@ -17,6 +17,9 @@ const TENTATIVE_MARGIN: f64 = 0.05;
 const TENTATIVE_LONGEST: f64 = 3600.0;
 /// Seconds after which the use of an unknown program says something about its need.
 const WATCHED: f64 = 60.0;
+/// The brake is so far below the cap, as a part of it and at the most: the rest is of less use for file cache.
+const BRAKE: u64 = 10;
+const BRAKE_MOST: u64 = 2 << 30;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -49,6 +52,8 @@ pub struct Config {
     pub pause: f64,
     /// Whether jobs may start in memory that was granted to others who do not use it.
     pub tentative: bool,
+    /// Whether the cap of a running job is raised when the job reaches it and there is memory.
+    pub raise_caps: bool,
     /// Host and port of an AI model outside this computer, and the address here where its queries are taken.
     pub ai_server: String,
     pub ai_listen: String,
@@ -79,6 +84,7 @@ impl Config {
             danger_memory: memory / 25,
             pause: 60.0,
             tentative: true,
+            raise_caps: true,
             ai_server: String::new(),
             ai_listen: "127.0.0.1:9931".into(),
             ai_queries: 1,
@@ -100,7 +106,7 @@ impl Config {
         share.max(1.0)
     }
 
-    /// The hard cap of all jobs together on a computer with this much memory. Only tentative jobs exceed the pool.
+    /// The hard cap of all jobs together on a computer with this much memory. Only what is lent exceeds the pool.
     pub fn most_together(&self, memory: u64) -> u64 {
         if self.tentative { memory.saturating_sub(self.least_free_memory).max(self.pool_memory) } else { self.pool_memory }
     }
@@ -130,6 +136,26 @@ pub struct Start {
     pub item: u32,
     pub cap: u64,
     pub tentative: bool,
+}
+
+/// A larger cap for a running job.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Raise {
+    pub run: u64,
+    pub item: u32,
+    pub cap: u64,
+    /// The part of it that is not in the pool.
+    pub lent: u64,
+}
+
+/// Above this use the kernel slows a job down, so much that there are seconds to raise its cap, however fast it is.
+pub fn brake(cap: u64) -> u64 {
+    cap - (cap / BRAKE).min(BRAKE_MOST)
+}
+
+/// Whether a job that holds this much memory, without what the kernel can take back, is at its brake.
+pub fn pressed(held: u64, cap: u64) -> bool {
+    held >= brake(cap) / 100 * 97
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -229,8 +255,12 @@ fn longest(state: &State, run: &Run) -> Option<f64> {
 }
 
 /// What a running job will probably need. Who asked for an amount may need it as file cache, which is not measured: it
-/// counts in full. An unknown program counts in full at first, and then as if it would still double its use.
-fn claim(state: &State, run: &Run, cap: u64, used: u64, elapsed: f64) -> u64 {
+/// counts in full. An unknown program counts in full at first, and then as if it would still double its use. A job whose cap
+/// was raised has passed what was asked for or learned: it counts as if it would grow by a quarter of its use.
+fn claim(state: &State, run: &Run, a: Option<&Attempt>, cap: u64, used: u64, elapsed: f64) -> u64 {
+    if a.is_some_and(|a| a.cap > a.first_cap) {
+        return run.limits.memory.unwrap_or(0).max(used.saturating_add(used / 4)).min(cap);
+    }
     if run.limits.memory.is_some() {
         return cap;
     }
@@ -288,11 +318,8 @@ impl Scheduler {
         }
     }
 
-    pub fn decide(&mut self, state: &State, config: &Config, measured: &Measured, now: f64) -> Decision {
-        let mut occupied = Self::occupied(state, config);
-        self.remember(state, config, &occupied, now);
-        let mut decision = Decision::default();
-        let mut started: HashMap<u64, u32> = HashMap::new();
+    /// What is left beside the running jobs.
+    fn free(&self, state: &State, config: &Config, measured: &Measured, now: f64) -> Free {
         let mut free = Free {
             memory: config.pool_memory,
             measured: i128::from(measured.memory_available) - i128::from(config.reserve_memory),
@@ -302,24 +329,18 @@ impl Scheduler {
             unused: 0,
         };
         let mut growth = 0;
-        let mut exclusive_runs = false;
         for run in state.active() {
             for item in run.running() {
-                let (cap, tentative, started) = run.attempt(item).map_or((0, false, now), |a| (a.cap, a.tentative, a.started));
+                let (cap, granted, started) = run.attempt(item).map_or((0, 0, now), |a| (a.cap, a.granted(), a.started));
                 let used = measured.used.get(&(run.id, item)).copied().unwrap_or(0);
-                let claim = claim(state, run, cap, used, now - started);
+                let claim = claim(state, run, run.attempt(item), cap, used, now - started);
                 growth += i128::from(claim.saturating_sub(used));
-                if tentative {
-                    // It takes nothing from the others: it goes when they need its memory.
-                    free.measured += i128::from(used);
-                } else {
-                    free.memory = free.memory.saturating_sub(cap);
-                    free.measured -= i128::from(cap.saturating_sub(used));
-                }
+                free.memory = free.memory.saturating_sub(granted);
+                // What was lent takes nothing from the others: the job goes when they need its memory.
+                free.measured += i128::from(used.min(cap)) - i128::from(granted);
                 free.cpus -= i64::from(run.limits.cpus);
                 free.gpus -= i64::from(run.limits.gpus);
                 free.jobs += 1;
-                exclusive_runs |= run.limits.exclusive;
             }
         }
 
@@ -329,6 +350,55 @@ impl Scheduler {
         if !config.tentative || now < self.tentative_pause {
             free.unused = 0;
         }
+        free
+    }
+
+    /// Larger caps for jobs that are at their brake. Twice the cap, as after a kill, or else at least a quarter more. It is
+    /// a part of the pool if there is room. Otherwise it is lent, and the job becomes one of those that go when memory is
+    /// short: without it, the job would end now. The oldest come first, because they have the most to lose.
+    pub fn raise(&self, state: &State, config: &Config, measured: &Measured, pressed: &[(u64, u32)], now: f64) -> Vec<Raise> {
+        if !config.raise_caps || now < self.pause_until {
+            return Vec::new();
+        }
+        let mut free = self.free(state, config, measured, now);
+        let found = |&(run, item): &(u64, u32)| state.runs.get(&run).and_then(|r| Some((r, item, r.attempt(item)?)));
+        let mut jobs: Vec<_> = pressed.iter().filter_map(found).collect();
+        jobs.sort_by(|a, b| a.2.started.total_cmp(&b.2.started).then(a.0.id.cmp(&b.0.id)).then(a.1.cmp(&b.1)));
+        let mut out = Vec::new();
+        for (run, item, a) in jobs {
+            let most = config.most(&run.project);
+            let largest = state.estimate(run).map_or(0, |e| e.largest());
+            let wanted = larger_cap(a.cap, largest, most);
+            let used = measured.used.get(&(run.id, item)).copied().unwrap_or(0);
+            let claimed = claim(state, run, Some(a), a.cap, used, now - a.started);
+            for cap in [wanted, (a.cap + a.cap / 4).min(wanted)] {
+                if cap <= a.cap {
+                    continue;
+                }
+                let more = cap - a.cap;
+                let guaranteed = a.lent == 0 && more <= free.memory && i128::from(more) <= free.measured;
+                if !guaranteed && i128::from(cap - claimed) > free.unused {
+                    continue;
+                }
+                if guaranteed {
+                    free.memory -= more;
+                    free.measured -= i128::from(more);
+                }
+                free.unused -= i128::from(cap - claimed);
+                out.push(Raise { run: run.id, item, cap, lent: if guaranteed { 0 } else { a.lent + more } });
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn decide(&mut self, state: &State, config: &Config, measured: &Measured, now: f64) -> Decision {
+        let mut occupied = Self::occupied(state, config);
+        self.remember(state, config, &occupied, now);
+        let mut decision = Decision::default();
+        let mut started: HashMap<u64, u32> = HashMap::new();
+        let mut free = self.free(state, config, measured, now);
+        let exclusive_runs = state.active().any(|r| r.limits.exclusive && r.running().len() > 0);
 
         let mut candidates: Vec<&Run> = Vec::new();
         for run in state.active().filter(|r| r.hold.is_none() && r.waiting() > 0) {
@@ -406,7 +476,7 @@ impl Scheduler {
                     free.memory -= cap;
                     free.measured -= i128::from(cap);
                 }
-                free.unused -= i128::from(need.unwrap_or_else(|| claim(state, run, cap, 0, 0.0)));
+                free.unused -= i128::from(need.unwrap_or_else(|| claim(state, run, None, cap, 0, 0.0)));
                 free.cpus -= i64::from(run.limits.cpus);
                 free.gpus -= i64::from(run.limits.gpus);
                 free.jobs += 1;
@@ -457,7 +527,7 @@ impl Scheduler {
                 let elapsed = (now - a.started).max(0.0);
                 // Without a prediction, or after it has passed: run times are heavy-tailed, so expect as long again.
                 let left = predicted.map(|d| d - elapsed).filter(|l| *l > 0.0).unwrap_or(elapsed.max(UNKNOWN));
-                ends.push((now + left, if a.tentative { 0 } else { a.cap }, &r.limits));
+                ends.push((now + left, a.granted(), &r.limits));
             }
         }
         ends.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -565,7 +635,7 @@ impl Scheduler {
         self.tentative_pause = now + config.pause;
     }
 
-    /// Tentative jobs that must end now, because too little is left beside what the others use and what was asked for.
+    /// Tentative jobs, and those with a lent part, that must end now, because too little is left beside what the others use and what was asked for.
     /// `ending` tells which jobs are on their way out already. The youngest go first: they lose the least.
     pub fn retreat(&mut self, state: &State, config: &Config, measured: &Measured, ending: &dyn Fn(u64, u32) -> bool, now: f64) -> Vec<(u64, u32)> {
         let mut available = i128::from(measured.memory_available);
@@ -579,9 +649,10 @@ impl Scheduler {
                     continue;
                 }
                 // What was asked for is kept, because file cache in it counts as available.
-                let kept = if run.limits.memory.is_some() { a.cap.max(used) } else { used };
+                // A raised cap is more than that, and nobody asked for the difference.
+                let kept = run.limits.memory.map_or(0, |_| a.first_cap).max(used);
                 available -= i128::from(kept - used);
-                if a.tentative {
+                if a.lent > 0 {
                     tentative.push((a.started, run.id, item, i128::from(kept)));
                 }
             }
@@ -607,7 +678,7 @@ impl Scheduler {
     pub fn victims(&self, state: &State, config: &Config) -> Vec<(u64, u32)> {
         let occupied = Self::occupied(state, config);
         let mut jobs: Vec<(f64, u32, f64, u64, u32)> = Vec::new();
-        let tentative = |run: u64, item: u32| state.runs[&run].attempt(item).is_some_and(|a| a.tentative);
+        let tentative = |run: u64, item: u32| state.runs[&run].attempt(item).is_some_and(|a| a.lent > 0);
         for run in state.active().filter(|r| r.restartable()) {
             let group = config.group(&run.project);
             let use_of_group: f64 =
@@ -1084,6 +1155,106 @@ mod tests {
         assert_eq!(d.start, [Start { run: big, item: 0, cap: 70 * G, tentative: false }]);
         carry_out_all(&mut s, &d, 20.0);
         assert_eq!(scheduler.retreat(&s, &config(), &m, NOBODY, 21.0).len(), 3, "its whole amount is kept for it");
+    }
+
+    fn raised(s: &mut State, r: &Raise) {
+        let attempt = s.runs[&r.run].attempt(r.item).unwrap().number;
+        s.apply(&Event::Raised { run: r.run, item: r.item, attempt, time: 30.0, cap: r.cap, lent: r.lent }).unwrap();
+    }
+
+    #[test]
+    fn the_brake_is_a_little_below_the_cap() {
+        assert_eq!((brake(10 * G), brake(80 * G), brake(0)), (9 * G, 78 * G, 0));
+        assert!(pressed(9 * G, 10 * G) && !pressed(8 * G, 10 * G));
+        assert!(pressed(78 * G, 80 * G) && !pressed(75 * G, 80 * G));
+    }
+
+    #[test]
+    fn a_cap_is_raised_from_the_pool_if_it_has_room() {
+        let mut s = State::default();
+        let id = add(&mut s, "/precious/x", "x", 2);
+        start(&mut s, id, 0, G);
+        start(&mut s, id, 1, 4 * G);
+        let scheduler = Scheduler::default();
+        let mut m = plenty();
+        m.used = HashMap::from([((id, 0), G), ((id, 1), 4 * G)]);
+        let r = scheduler.raise(&s, &config(), &m, &[(id, 1), (id, 0), (9, 9)], 20.0);
+        assert_eq!(r, [Raise { run: id, item: 0, cap: 2 * G, lent: 0 }, Raise { run: id, item: 1, cap: 8 * G, lent: 0 }]);
+        r.iter().for_each(|r| raised(&mut s, r));
+        assert_eq!(s.runs[&id].attempt(1).unwrap().granted(), 8 * G);
+        let off = Config { raise_caps: false, ..config() };
+        assert_eq!(scheduler.raise(&s, &off, &m, &[(id, 0)], 20.0), []);
+    }
+
+    #[test]
+    fn a_cap_grows_by_a_quarter_if_not_more_and_never_beyond_what_the_project_may_use() {
+        let mut s = State::default();
+        let id = add(&mut s, "/precious/x", "x", 1);
+        start(&mut s, id, 0, 40 * G);
+        let mut m = Measured { memory_available: 25 * G, ..plenty() };
+        m.used.insert((id, 0), 40 * G);
+        let scheduler = Scheduler::default();
+        let r = scheduler.raise(&s, &config(), &m, &[(id, 0)], 20.0);
+        assert_eq!(r, [Raise { run: id, item: 0, cap: 50 * G, lent: 0 }]);
+        m.memory_available = 12 * G;
+        assert_eq!(scheduler.raise(&s, &config(), &m, &[(id, 0)], 20.0), [], "neither the reserve nor the margin is touched");
+        let other = add(&mut s, "/other/x", "x", 1);
+        start(&mut s, other, 0, 35 * G);
+        assert_eq!(scheduler.raise(&s, &config(), &plenty(), &[(other, 0)], 20.0), []);
+    }
+
+    #[test]
+    fn a_cap_is_lent_when_the_pool_is_full_and_goes_when_memory_is_short() {
+        let mut s = State::default();
+        let id = add(&mut s, "/precious/x", "x", 2);
+        start(&mut s, id, 0, 60 * G);
+        start(&mut s, id, 1, 10 * G);
+        let mut m = Measured { memory_available: 60 * G, ..plenty() };
+        m.used = HashMap::from([((id, 0), 10 * G), ((id, 1), 10 * G)]);
+        let mut scheduler = Scheduler::default();
+        // The first job is not known, and may double its use.
+        let r = scheduler.raise(&s, &config(), &m, &[(id, 1)], 3000.0);
+        assert_eq!(r, [Raise { run: id, item: 1, cap: 20 * G, lent: 10 * G }]);
+        let without = Config { tentative: false, ..config() };
+        assert_eq!(scheduler.raise(&s, &without, &m, &[(id, 1)], 3000.0), [], "nobody would watch it");
+        raised(&mut s, &r[0]);
+        assert_eq!(s.runs[&id].attempt(1).unwrap().granted(), 10 * G, "it keeps its place in the pool");
+        assert_eq!(scheduler.victims(&s, &config())[0], (id, 1));
+        // Its next raise is lent too.
+        m.used.insert((id, 1), 20 * G);
+        assert_eq!(scheduler.raise(&s, &config(), &m, &[(id, 1)], 3000.0), [Raise { run: id, item: 1, cap: 40 * G, lent: 30 * G }]);
+        m.memory_available = 9 * G;
+        assert_eq!(scheduler.raise(&s, &config(), &m, &[(id, 1)], 3000.0), []);
+        assert_eq!(scheduler.retreat(&s, &config(), &m, NOBODY, 3000.0), [(id, 1)]);
+    }
+
+    #[test]
+    fn a_job_does_not_go_for_the_unused_part_of_its_raised_cap() {
+        let mut s = State::default();
+        let id = add_with(&mut s, "/precious/x", "x", 1, |x| x.limits.memory = Some(45 * G));
+        start(&mut s, id, 0, 45 * G);
+        raised(&mut s, &Raise { run: id, item: 0, cap: 70 * G, lent: 25 * G });
+        let mut m = Measured { memory_available: 25 * G, ..plenty() };
+        m.used.insert((id, 0), 46 * G);
+        let mut scheduler = Scheduler::default();
+        assert_eq!(scheduler.retreat(&s, &config(), &m, NOBODY, 100.0), []);
+        // It only needs what it asked for, which may be file cache.
+        m.used.insert((id, 0), 25 * G);
+        assert_eq!(scheduler.retreat(&s, &config(), &m, NOBODY, 100.0), [(id, 0)]);
+    }
+
+    #[test]
+    fn memory_for_larger_caps_is_given_only_once_and_the_oldest_job_gets_it() {
+        let mut s = State::default();
+        let id = add(&mut s, "/precious/x", "x", 3);
+        for (item, time) in [(0, 30.0), (1, 10.0), (2, 20.0)] {
+            s.apply(&Event::Started { run: id, item, attempt: 1, time, cap: 20 * G, boot: "b".into(), tentative: false }).unwrap();
+        }
+        let mut m = Measured { memory_available: 40 * G, ..plenty() };
+        m.used = (0..3).map(|i| ((id, i), 20 * G)).collect();
+        let r = Scheduler::default().raise(&s, &config(), &m, &[(id, 0), (id, 1), (id, 2)], 40.0);
+        let more: u64 = r.iter().map(|r| r.cap - 20 * G).sum();
+        assert!(!r.is_empty() && r[0].item == 1 && more <= 30 * G, "{r:?}");
     }
 
     fn promote(s: &mut State, run: u64, on: bool, time: f64) {

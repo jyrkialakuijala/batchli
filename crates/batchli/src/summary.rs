@@ -62,6 +62,8 @@ struct Jobs {
     unused_by: BTreeMap<String, f64>,
     /// Tentative attempts and their seconds: finished, and ended because others needed the memory.
     tentative: [(u32, f64); 2],
+    /// Attempts that finished with more memory than their first cap, and those whose cap was raised in vain.
+    raised: [(u32, f64); 2],
     /// Jobs that used more CPU time than they were granted.
     greedy: BTreeMap<String, f64>,
 }
@@ -79,7 +81,8 @@ fn jobs(events: &[Event], since: f64) -> Result<(State, Jobs), String> {
             Event::Ended(e) => {
                 let range = predicted.remove(&(e.run, e.item)).flatten();
                 let run = state.runs.get(&e.run).ok_or("the journal ends a run that it does not know")?;
-                let (cap, tentative) = run.attempt(e.item).map_or((0, false), |a| (a.cap, a.tentative));
+                let (cap, tentative) = run.attempt(e.item).map_or((0, false), |a| (a.granted(), a.tentative));
+                let first = run.attempt(e.item).filter(|a| a.cap > a.first_cap).map(|a| a.first_cap);
                 if e.time >= since {
                     *jobs.ends.entry(e.cause.to_string()).or_insert(0.0) += 1.0;
                     if e.cause == Cause::Ok {
@@ -100,8 +103,11 @@ fn jobs(events: &[Event], since: f64) -> Result<(State, Jobs), String> {
                         let t = &mut jobs.tentative[usize::from(e.cause == Cause::NeedsRoom)];
                         *t = (t.0 + 1, t.1 + e.elapsed);
                     }
-                    // Nothing of the pool was granted to a tentative job.
-                    let cap = if tentative { 0 } else { cap };
+                    // Not counted: one that finished below its first cap, which would have been enough.
+                    if first.is_some_and(|f| e.cause != Cause::Ok || e.peak > f) {
+                        let r = &mut jobs.raised[usize::from(e.cause != Cause::Ok)];
+                        *r = (r.0 + 1, r.1 + e.elapsed);
+                    }
                     let unused = cap.saturating_sub(e.peak) as f64 * e.elapsed;
                     jobs.granted += cap as f64 * e.elapsed;
                     jobs.unused += unused;
@@ -173,6 +179,8 @@ pub fn summarize(events: &[Event], lines: &[(f64, Message)], since: f64, now: f6
     say("unused_memory_by", list(largest(&jobs.unused_by), &|v| percent(v, unused)));
     let [done, gone] = jobs.tentative;
     say("tentative_jobs", format!("{} finished ({:.0} s), {} ended for others ({:.0} s lost)", done.0, done.1, gone.0, gone.1));
+    let [saved, vain] = jobs.raised;
+    say("raised_caps", format!("{} finished ({:.0} s of work kept), {} ended all the same ({:.0} s lost)", saved.0, saved.1, vain.0, vain.1));
     let n = jobs.errors.len();
     say("durations_predicted", format!("{n} of {} jobs of at least {LEAST_DURATION} s", n + jobs.unpredicted));
     if n > 0 {
@@ -330,6 +338,7 @@ mod tests {
             "durations_predicted=1 of 2 jobs of at least 10 s",
             "durations_in_the_80%_range=100.0%",
             "tentative_jobs=0 finished (0 s), 0 ended for others (0 s lost)",
+            "raised_caps=0 finished (0 s of work kept), 0 ended all the same (0 s lost)",
             "threads_used_per_granted=my-project/sweep1:4.0",
             "time_with_statistics=10.0%",
             "waited_for=cpus:75.0% own_limit:25.0%",
@@ -342,6 +351,21 @@ mod tests {
         ] {
             has(&text, expected);
         }
+    }
+
+    #[test]
+    fn raised_caps_count_when_they_were_needed() {
+        let mut events = vec![submitted(1, 0.0, 3)];
+        // The peak is 250: above the first cap in the first two.
+        for (item, first, cause) in [(0, 200, Cause::Ok), (1, 200, Cause::NeedsRoom), (2, 260, Cause::Ok)] {
+            let [mut start, end] = attempt(1, item, 5.0, 100.0, cause, 1.0);
+            if let Event::Started { cap, .. } = &mut start {
+                *cap = first;
+            }
+            events.extend([start, Event::Raised { run: 1, item, attempt: 1, time: 50.0, cap: 400, lent: 200 }, end]);
+        }
+        let text = summarize(&events, &[], 0.0, 600.0).unwrap();
+        has(&text, "raised_caps=1 finished (100 s of work kept), 1 ended all the same (100 s lost)");
     }
 
     #[test]

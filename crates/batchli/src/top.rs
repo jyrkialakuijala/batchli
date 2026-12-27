@@ -428,7 +428,7 @@ impl View {
             jobs += 1;
             // A tentative job uses what was granted to others.
             tentative += usize::from(a.tentative);
-            cap += if a.tentative { 0.0 } else { a.cap as f64 };
+            cap += a.granted() as f64;
             cpus += r.limits.cpus;
             used += u.memory.min(a.cap as f64);
             busy += u.busy;

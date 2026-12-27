@@ -127,6 +127,11 @@ pub struct Facts {
     pub most: u64,
 }
 
+/// The cap after one that was too small.
+pub fn larger_cap(cap: u64, largest: u64, most: u64) -> u64 {
+    cap.saturating_mul(2).max((largest as f64 * 1.2) as u64).max(LEAST_CAP).min(most)
+}
+
 pub fn next(cause: Cause, f: &Facts) -> Next {
     let again = |cap| if f.restartable { Next::Again { cap } } else { Next::Failed(cause) };
     match cause {
@@ -137,10 +142,7 @@ pub fn next(cause: Cause, f: &Facts) -> Next {
         Cause::LogLimit | Cause::DiskShort => Next::Failed(cause),
         Cause::MemoryCap if !f.restartable => Next::Failed(cause),
         Cause::MemoryCap if f.cap >= f.most => Next::Failed(Cause::TooLarge),
-        Cause::MemoryCap => {
-            let wanted = f.cap.saturating_mul(2).max((f.largest as f64 * 1.2) as u64).max(LEAST_CAP);
-            Next::Again { cap: Some(wanted.min(f.most)) }
-        }
+        Cause::MemoryCap => Next::Again { cap: Some(larger_cap(f.cap, f.largest, f.most)) },
         Cause::StoppedEarly if f.progress => again(None),
         Cause::StoppedEarly => Next::Failed(cause),
         Cause::Suspect if f.suspicions >= 2 => Next::Failed(cause),

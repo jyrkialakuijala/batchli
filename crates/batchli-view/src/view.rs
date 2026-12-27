@@ -62,6 +62,17 @@ impl View {
                 let memory = if *tentative { 0.0 } else { *cap as f64 };
                 self.spans.push(Span { project, start: *time, end: None, memory, cpus });
             }
+            Event::Raised { run, item, time, .. } => {
+                let granted = self.state.runs[run].attempt(*item).map_or(0, |a| a.granted()) as f64;
+                if let Some(i) = self.open.get_mut(&(*run, *item)) {
+                    let Span { project, memory, cpus, .. } = self.spans[*i];
+                    if granted != memory {
+                        self.spans[*i].end = Some(*time);
+                        *i = self.spans.len();
+                        self.spans.push(Span { project, start: *time, end: None, memory: granted, cpus });
+                    }
+                }
+            }
             Event::Ended(e) => {
                 if let Some(i) = self.open.remove(&(e.run, e.item)) {
                     self.spans[i].end = Some(e.time);

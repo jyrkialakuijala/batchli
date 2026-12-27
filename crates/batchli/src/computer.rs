@@ -47,6 +47,16 @@ pub fn needed_memory(stat: &str) -> u64 {
     (get("anon") + get("shmem") + get("kernel")).saturating_sub(get("slab_reclaimable"))
 }
 
+/// Memory of a control group without what the kernel can take back at any time. `current` is its `memory.current`. Unlike
+/// `needed_memory`, this includes files that a program has locked in memory.
+pub fn held_memory(current: &str, stat: &str) -> u64 {
+    let get = |key: &str| -> u64 {
+        stat.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok()).unwrap_or(0)
+    };
+    let free = get("active_file") + get("inactive_file") + get("slab_reclaimable");
+    current.trim().parse::<u64>().unwrap_or(0).saturating_sub(free)
+}
+
 /// CPU time of a control group in seconds.
 pub fn cpu_seconds(stat: &str) -> f64 {
     let usage = stat.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse::<f64>().ok());
@@ -94,6 +104,13 @@ pub fn load() -> Load {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_files_are_held_and_file_cache_is_not() {
+        let stat = "anon 100\nfile 900\nkernel 30\ninactive_file 300\nactive_file 200\nunevictable 400\nslab_reclaimable 10\n";
+        assert_eq!((held_memory("1030\n", stat), needed_memory(stat)), (520, 120));
+        assert_eq!((held_memory("", stat), held_memory("5", "")), (0, 5));
+    }
 
     #[test]
     fn meminfo_lines() {

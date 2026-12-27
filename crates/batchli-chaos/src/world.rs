@@ -56,6 +56,7 @@ pub struct Settings {
     /// Another value for the setting `patience` of Batchli, in seconds.
     pub patience: Option<f64>,
     pub tentative: bool,
+    pub raise_caps: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,6 +81,7 @@ pub struct Outcome {
     /// Jobs of Batchli that started in memory granted to others, and other ones that the kernel ended for a full pool.
     pub tentative: u32,
     pub innocent: u32,
+    pub raised: u32,
     /// Seconds from submission to the end. For unfinished experiments, the time until the end of the simulation.
     pub turnaround: Vec<f64>,
 }
@@ -176,6 +178,7 @@ impl World {
         let mut config = Config::for_computer(c.memory as u64, c.threads, 0);
         config.patience = settings.patience.unwrap_or(config.patience);
         config.tentative = settings.tentative;
+        config.raise_caps = settings.raise_caps;
         World {
             activity: Activity::new(seed, settings.days * DAY),
             people,
@@ -256,8 +259,27 @@ impl World {
             }
         }
         for (i, cause) in ended.into_iter().rev() {
+            if cause == Cause::MemoryCap && self.raise(i) {
+                continue;
+            }
             self.end(i, cause);
         }
+    }
+
+    /// A job at its cap gets a larger one if there is memory. The real brake holds it for longer than one step.
+    fn raise(&mut self, index: usize) -> bool {
+        let measured = self.measured();
+        let memory = self.jobs[index].memory;
+        let Kind::Queued { run, item, attempt, cap, .. } = &mut self.jobs[index].kind else { return false };
+        let q = &mut self.queue;
+        while memory > *cap {
+            let Some(r) = q.scheduler.raise(&q.state, &q.config, &measured, &[(*run, *item)], self.now).pop() else { return false };
+            let event = Event::Raised { run: *run, item: *item, attempt: *attempt, time: self.now, cap: r.cap, lent: r.lent };
+            q.state.apply(&event).expect("a larger cap for a running job");
+            self.outcome.raised += 1;
+            *cap = r.cap as f64;
+        }
+        true
     }
 
     /// Remove a job, and tell whoever started it.
@@ -584,7 +606,7 @@ mod tests {
 
     fn settings(days: f64) -> Settings {
         let computer = Computer { memory: 128.0 * GIB, swap: 8.0 * GIB, threads: 32 };
-        Settings { computer, days, load: 1.0, agents: Some(12), session_crash: 1.0, night_watch: false, patience: None, tentative: true }
+        Settings { computer, days, load: 1.0, agents: Some(12), session_crash: 1.0, night_watch: false, patience: None, tentative: true, raise_caps: true }
     }
     const WITH: Scenario = Scenario { batchli: true, bypass: 0.0, careless: 0.0 };
     const CARELESS: Scenario = Scenario { batchli: false, bypass: 0.0, careless: 1.0 };
@@ -637,8 +659,8 @@ mod tests {
                     w.agents();
                     w.launch();
                     w.serve();
-                    let caps: f64 = w.jobs.iter().map(|j| if let Kind::Queued { cap, tentative: false, .. } = j.kind { cap } else { 0.0 }).sum();
-                    assert!(caps <= w.queue.config.pool_memory as f64);
+                    let granted = |j: &Job| if let Kind::Queued { run, item, .. } = j.kind { w.queue.state.runs[&run].attempt(item).map_or(0, |a| a.granted()) } else { 0 };
+                    assert!(w.jobs.iter().map(granted).sum::<u64>() <= w.queue.config.pool_memory);
                 }
                 let open: usize = w.people.iter().map(|p| p.open.len()).sum();
                 assert_eq!(open, w.experiments.len());

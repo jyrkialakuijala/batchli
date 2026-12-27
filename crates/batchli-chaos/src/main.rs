@@ -24,9 +24,10 @@ const HELP: &str = "batchli-chaos: simulate agents that overload one computer, w
   --night-watch        somebody can restart the computer at night too
   --patience S         how long a large job waits until smaller ones may no longer pass it, in Batchli (its default)
   --journal FILE       instead of a simulation: the jobs recorded in this journal, scheduled anew by this version with the
-                       settings of this computer. With it only --patience, --no-tentative and --seeds, for
-                       shifted repetitions, are possible
-  --no-tentative       no job starts in memory that others were granted but do not use";
+                       settings of this computer. With it only --patience, --no-tentative, --no-raise and
+                       --seeds, for shifted repetitions, are possible
+  --no-tentative       no job starts in memory that others were granted but do not use
+  --no-raise           no job gets a larger cap while it runs";
 
 const SCENARIOS: [(&str, Scenario); 5] = [
     ("without, 1 in 4 does not look", Scenario { batchli: false, bypass: 0.0, careless: 0.25 }),
@@ -46,13 +47,13 @@ struct Options {
 
 fn options() -> Result<Options, String> {
     let computer = Computer { memory: 128.0 * GIB, swap: 8.0 * GIB, threads: 32 };
-    let settings = Settings { computer, days: 14.0, load: 1.0, agents: None, session_crash: 0.1, night_watch: false, patience: None, tentative: true };
+    let settings = Settings { computer, days: 14.0, load: 1.0, agents: None, session_crash: 0.1, night_watch: false, patience: None, tentative: true, raise_caps: true };
     let mut o = Options { settings, seeds: 20, threads: 2, each: false, journal: None };
     let mut words = std::env::args().skip(1);
     // The first word that a journal has no use for.
     let mut simulated = None;
     while let Some(word) = words.next() {
-        if !["--journal", "--patience", "--no-tentative", "--seeds"].contains(&word.as_str()) {
+        if !["--journal", "--patience", "--no-tentative", "--no-raise", "--seeds"].contains(&word.as_str()) {
             simulated.get_or_insert_with(|| word.clone());
         }
         if word == "--night-watch" {
@@ -61,6 +62,10 @@ fn options() -> Result<Options, String> {
         }
         if word == "--no-tentative" {
             o.settings.tentative = false;
+            continue;
+        }
+        if word == "--no-raise" {
+            o.settings.raise_caps = false;
             continue;
         }
         if word == "--each" {
@@ -156,7 +161,7 @@ fn quantile(values: &mut [f64], q: f64) -> f64 {
 type Measure = (&'static str, usize, fn(&Outcome, f64) -> f64);
 
 /// Name, decimals, and the value for one seed and a number of days.
-const MEASURES: [Measure; 15] = [
+const MEASURES: [Measure; 16] = [
     ("session crashes per week", 1, |o, d| f64::from(o.crashes) * 7.0 / d),
     ("memory exhausted per week", 1, |o, d| f64::from(o.exhausted) * 7.0 / d),
     ("agents lost per week", 1, |o, d| o.agents_lost as f64 * 7.0 / d),
@@ -171,6 +176,7 @@ const MEASURES: [Measure; 15] = [
     ("ended at the cap per day", 1, |o, d| f64::from(o.capped) / d),
     ("ended to free memory per day", 2, |o, d| f64::from(o.relieved) / d),
     ("started tentatively per day", 1, |o, d| f64::from(o.tentative) / d),
+    ("caps raised per day", 1, |o, d| f64::from(o.raised) / d),
     // The harm that tentative jobs could do: the kernel ends another job because the pool is full.
     ("others ended, full pool/week", 2, |o, d| f64::from(o.innocent) * 7.0 / d),
 ];
@@ -229,7 +235,7 @@ fn report_each(o: &Options, results: &[Vec<Outcome>]) {
 fn main() {
     match options() {
         Ok(Options { journal: Some(path), settings, seeds, .. }) => {
-            if let Err(e) = replay::main(&path, settings.patience, settings.tentative, seeds) {
+            if let Err(e) = replay::main(&path, &settings, seeds) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }

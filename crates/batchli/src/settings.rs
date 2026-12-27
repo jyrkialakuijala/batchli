@@ -35,6 +35,7 @@ fn set(config: &mut Config, line: &str) -> Result<(), String> {
         "pool_cpus" => config.pool_cpus = whole()?,
         "gpus" => config.gpus = whole()?,
         "tentative" => config.tentative = whole()? != 0,
+        "raise_caps" => config.raise_caps = whole()? != 0,
         "reserve_memory" => config.reserve_memory = parse_bytes(value)?,
         "least_free_memory" => config.least_free_memory = parse_bytes(value)?,
         "reserve_disk" => {
@@ -93,10 +94,10 @@ mod tests {
 
     #[test]
     fn settings_are_read() {
-        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\ntentative=0\nreserve_disk=1G\nlog_limit=2M\nkeep_logs=2d\nkeep_failed_output=90\nai_server=http://box:80/\nai_queries=8\nai_context=131072\nai_listen=127.0.0.1:81";
+        let text = "pool_memory = 50G  # half\npool_cpus=20\nshare=80 /a/b/\nshare=5.5 /c d\ngpus=0\ntentative=0\nraise_caps=0\nreserve_disk=1G\nlog_limit=2M\nkeep_logs=2d\nkeep_failed_output=90\nai_server=http://box:80/\nai_queries=8\nai_context=131072\nai_listen=127.0.0.1:81";
         let c = read(text, base()).unwrap();
         assert_eq!((c.pool_memory, c.pool_cpus, c.gpus, c.reserve_disk), (50 << 30, 20, 0, 1 << 30));
-        assert!(base().tentative && !c.tentative);
+        assert!(base().tentative && !c.tentative && base().raise_caps && !c.raise_caps);
         assert_eq!((c.danger_disk, c.log_limit), (1 << 28, 2 << 20));
         assert_eq!((c.keep_logs, c.keep_failed_output), (172_800.0, 90.0));
         assert_eq!((c.ai_server.as_str(), c.ai_listen.as_str(), c.ai_queries, c.ai_context), ("box:80", "127.0.0.1:81", 8, 131_072));

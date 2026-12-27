@@ -292,7 +292,23 @@ Reports from jobs are advisory. The kernel's measurements decide.
 - Each job runs in its own control group with a **hard memory cap** and no swap. Polling cannot catch a job that
   allocates gigabytes per second, so the cap is always in place. When it is reached, the whole job is killed
   (`memory.oom.group`), never only one of its processes.
-- **The hard caps of all running jobs, and of the contained group (5.4), fit in the pool together.**
+- **A brake below the cap.** `memory.high` is 10 % below it, and at most 2 GiB, because file cache can use less above it. A
+  job that reaches the brake is slowed down by the kernel, not killed. In a test with a cap of 1 GiB, 8 threads that wrote to
+  new memory at full speed were killed after 0.2 s without a brake, and were still held after 11 s with one. The service looks
+  every 0.25 s and then does one of two things:
+  - *It raises the cap* to twice its size, or by a quarter if there is not more. The new part comes from the pool, or else is
+    lent under the rules for tentative jobs (6.4): the job keeps its place in the pool, but the guard may end it when memory
+    is short. Without the raise it would end now. The event `raised` is in the journal before the limit changes, and a
+    restarted service sets the limits of such jobs again.
+  - *It takes the brake off* if there is no memory, or if the journal cannot be written. The job then finishes below its cap
+    or ends there, as without a brake. It never stays slow.
+
+  The brake also helps jobs that only write files. Without it, a job with a cap of 200 MiB that wrote 800 MiB to the disk was
+  killed, in 4 of 4 tries, because its cache was full of data that was not on the disk yet. With it, all 3 finished.
+
+  What counts is memory that the kernel cannot take back, so file cache alone raises no cap. If the service is down, jobs at
+  their brake are slow until it is back.
+- **The hard caps of all running jobs, and of the contained group (5.4), fit in the pool together**, except for what is lent.
 - **Admission also checks what is measured.** A job starts only if the memory that is really free covers its cap, since
   memory can stay occupied after a job has ended.
 - Each job has its own `/tmp` and `/dev/shm`, removed when it ends. Files there are held in memory and would otherwise
@@ -385,7 +401,7 @@ counts, whatever the exit code.
 |---|---|---|
 | `ok` | Exit code 0 | Complete |
 | `error` | Any other exit code or signal | Failed, no retry |
-| `memory_cap` | The control group's own `oom_kill` count | Requeue with twice the cap, or 1.2 times the largest need seen in the batch if that is more, up to what the project may use on any computer |
+| `memory_cap` | The control group's own `oom_kill` count. Only if its cap could not be raised (5.1) | Requeue with twice the cap, or 1.2 times the largest need seen in the batch if that is more, up to what the project may use on any computer |
 | `stopped_early` | Exit code 75 | Requeue if `done` or `checkpoint` advanced; otherwise failed |
 | `needs_room` | The service stopped it for the reserve, a reservation or another project | Requeue |
 | `superseded` | The service stopped it for a newer generation | Back to the queue of its own generation, where it fades (6.3) |
@@ -528,6 +544,9 @@ tentatively, outside the sum of the caps:
   ends one job only if less than twice `least_free_memory` is available.
 - *What it brought:* 40 replays of the first recorded day, with submissions shifted by up to 60 s, had a mean wait for the
   first start of 22 s instead of 102 s, and it was shorter in all of them. Work lost to kills was 27600 s instead of 24900 s.
+- *Larger caps for running jobs* (5.1) are lent in the same way. Such a job is expected to grow by a quarter of its use. When
+  the guard's rule counts what must stay free, it counts what was asked for, not the raised cap: otherwise a job of 7.6 hours
+  would have been ended in a replay while 45 GiB were free.
 
 ### 6.5 Timing measurements
 

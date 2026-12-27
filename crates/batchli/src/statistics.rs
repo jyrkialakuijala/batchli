@@ -134,6 +134,7 @@ impl Statistics {
             .with("other_job_memory", c.other_job_memory)
             .with("patience", c.patience)
             .with("tentative", u8::from(c.tentative))
+            .with("raise_caps", u8::from(c.raise_caps))
             .with("ai_queries", c.ai_queries)
             .with("ai_context", c.ai_context);
         let m = c.shares.iter().fold(m, |m, (folder, share)| m.with("share", format!("{share} {folder}")));
