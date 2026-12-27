@@ -110,14 +110,8 @@ fn recorded(events: &[Event]) -> std::result::Result<Result, String> {
     Ok(Result { capped, relieved, tentative, lost, ..measure(&state, &first) })
 }
 
-pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: f64) -> std::result::Result<Result, String> {
-    let (needs, typical) = needs(events);
-    let need = |key: (u64, u32)| {
-        let duration = typical.get(&key.0).copied().unwrap_or(1.0);
-        needs.get(&key).cloned().unwrap_or(Need { duration, memory: 0, cpu: duration, cause: Cause::Ok })
-    };
-    let kept = |e: &&Event| !matches!(e, Event::Started { .. } | Event::Ended(_) | Event::Retried { .. });
-    let time_of = |e: &Event| match e {
+fn time_of(e: &Event) -> f64 {
+    match e {
         Event::Submitted(s) => s.time,
         Event::Ended(e) => e.time,
         Event::Extended { time, .. }
@@ -127,13 +121,23 @@ pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: 
         | Event::Retried { time, .. }
         | Event::Promoted { time, .. }
         | Event::Updated { time, .. } => *time,
+    }
+}
+
+/// Requests are handled in the order of `events`, which must be that of their times.
+pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: f64) -> std::result::Result<Result, String> {
+    let (needs, typical) = needs(events);
+    let need = |key: (u64, u32)| {
+        let duration = typical.get(&key.0).copied().unwrap_or(1.0);
+        needs.get(&key).cloned().unwrap_or(Need { duration, memory: 0, cpu: duration, cause: Cause::Ok })
     };
+    let kept = |e: &&Event| !matches!(e, Event::Started { .. } | Event::Ended(_) | Event::Retried { .. });
     let mut requests = events.iter().filter(kept).peekable();
     let (mut state, mut scheduler, mut first) = (State::default(), Scheduler::default(), HashMap::new());
     // By run and item: the end, its cause, and the memory in use.
     let mut running: BTreeMap<(u64, u32), (f64, Cause, u64)> = BTreeMap::new();
     let (mut capped, mut relieved, mut tentative, mut lost) = (0, 0, 0, 0.0);
-    let Some(mut now) = requests.peek().map(|e| time_of(e)) else { return Ok(Result::default()) };
+    let Some(mut now) = requests.peek().copied().map(time_of) else { return Ok(Result::default()) };
     loop {
         while let Some(event) = requests.next_if(|e| time_of(e) <= now) {
             state.apply(event)?;
@@ -191,7 +195,7 @@ pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: 
             let job = if n.memory > s.cap { (now + REACHES_CAP * n.duration, cause, s.cap) } else { (now + n.duration, n.cause, n.memory) };
             running.insert((s.run, s.item), job);
         }
-        let request = requests.peek().map(|e| time_of(e));
+        let request = requests.peek().copied().map(time_of);
         let end = running.values().map(|j| j.0).min_by(f64::total_cmp);
         let round = (!decision.waiting.is_empty() && !running.is_empty()).then_some(now + ROUND);
         match [request, end, round].into_iter().flatten().min_by(f64::total_cmp) {
@@ -205,14 +209,24 @@ pub fn replay(events: &[Event], outside: &[(f64, f64)], config: &Config, total: 
 /// The same submissions, each up to `most` seconds later. One recorded day is one sample: small shifts can make a large
 /// job just miss its turn, so that a single comparison says little.
 fn shifted(events: &[Event], most: f64, random: &mut Random) -> Vec<Event> {
-    let mut later = HashMap::new();
+    let (mut later, mut latest) = (HashMap::new(), 0.0f64);
     let mut all = events.to_vec();
     for e in &mut all {
-        let by = *later.entry(e.run()).or_insert_with(|| most * random.uniform());
+        if let Event::Submitted(s) = e {
+            // The numbers of runs must stay in order.
+            latest = latest.max(s.time + most * random.uniform());
+            later.insert(s.run, latest - s.time);
+            s.time = latest;
+        }
+    }
+    // All else that belongs to a run moves with it, so that nothing comes before its submission.
+    for e in &mut all {
+        let by = later.get(&e.run()).copied().unwrap_or(0.0);
         match e {
-            Event::Submitted(s) => s.time += by,
-            Event::Ended(_) | Event::Started { .. } => {}
+            Event::Submitted(_) => {}
+            Event::Ended(e) => e.time += by,
             Event::Extended { time, .. }
+            | Event::Started { time, .. }
             | Event::Held { time, .. }
             | Event::Resumed { time, .. }
             | Event::Retried { time, .. }
@@ -220,14 +234,8 @@ fn shifted(events: &[Event], most: f64, random: &mut Random) -> Vec<Event> {
             | Event::Updated { time, .. } => *time += by,
         }
     }
-    // The numbers of runs must stay in order.
-    let mut latest = 0.0f64;
-    for e in &mut all {
-        if let Event::Submitted(s) = e {
-            latest = latest.max(s.time);
-            s.time = latest;
-        }
-    }
+    // Events of the same time keep their order.
+    all.sort_by(|a, b| time_of(a).total_cmp(&time_of(b)));
     all
 }
 
@@ -274,6 +282,14 @@ pub fn main(path: &Path, patience: Option<f64>, tentative: bool, seeds: u64) -> 
     // Only runs that ended both times can be compared.
     let both: Vec<u64> = old.turnaround.keys().filter(|id| new.turnaround.contains_key(id)).copied().collect();
     let of = |m: &BTreeMap<u64, f64>| -> Vec<f64> { both.iter().filter_map(|id| m.get(id)).copied().collect() };
+    println!(
+        "Pool of {:.0} GiB and {} threads, on {:.0} GiB of memory; patience {} s, tentative starts {}",
+        config.pool_memory as f64 / (1u64 << 30) as f64,
+        config.pool_cpus,
+        total / (1u64 << 30) as f64,
+        config.patience,
+        if config.tentative { "on" } else { "off" }
+    );
     println!("{} experiments, {} measurements of the memory outside Batchli\n", both.len(), outside.len());
     println!("{:<32}{:>12}{:>12}", "", "recorded", "replayed");
     for (name, a, b) in [("turnaround", of(&old.turnaround), of(&new.turnaround)), ("wait for the first start", of(&old.wait), of(&new.wait))] {
@@ -373,6 +389,25 @@ mod tests {
         let new = shifted(&events, 60.0, &mut Random::new(1));
         let times: Vec<f64> = new.iter().map(|e| if let Event::Submitted(s) = e { s.time } else { 0.0 }).collect();
         assert!(times.is_sorted() && times.iter().zip(1..).all(|(t, i)| *t >= f64::from(i) && *t < 111.0));
+    }
+
+    #[test]
+    fn shifted_events_are_in_the_order_of_time_and_follow_their_submission() {
+        let mut events = Vec::new();
+        for i in 1..=50 {
+            let t = i as f64;
+            events.push(submitted(i, t, None));
+            events.push(Event::Held { run: i, kill: false, by: "human".into(), reason: String::new(), time: t + 0.5 });
+        }
+        for seed in 1..=20 {
+            let new = shifted(&events, 60.0, &mut Random::new(seed));
+            assert!(new.iter().map(time_of).is_sorted());
+            for run in 1..=50 {
+                let own: Vec<&Event> = new.iter().filter(|e| e.run() == run).collect();
+                assert!(matches!(own[..], [Event::Submitted(_), Event::Held { .. }]));
+                assert!((time_of(own[1]) - time_of(own[0]) - 0.5).abs() < 1e-9);
+            }
+        }
     }
 
     #[test]

@@ -24,8 +24,8 @@ const HELP: &str = "batchli-chaos: simulate agents that overload one computer, w
   --night-watch        somebody can restart the computer at night too
   --patience S         how long a large job waits until smaller ones may no longer pass it, in Batchli (its default)
   --journal FILE       instead of a simulation: the jobs recorded in this journal, scheduled anew by this version with the
-                       settings of this computer. Only --patience, --no-tentative and --seeds, for shifted
-                       repetitions, also count
+                       settings of this computer. With it only --patience, --no-tentative and --seeds, for
+                       shifted repetitions, are possible
   --no-tentative       no job starts in memory that others were granted but do not use";
 
 const SCENARIOS: [(&str, Scenario); 5] = [
@@ -49,7 +49,12 @@ fn options() -> Result<Options, String> {
     let settings = Settings { computer, days: 14.0, load: 1.0, agents: None, session_crash: 0.1, night_watch: false, patience: None, tentative: true };
     let mut o = Options { settings, seeds: 20, threads: 2, each: false, journal: None };
     let mut words = std::env::args().skip(1);
+    // The first word that a journal has no use for.
+    let mut simulated = None;
     while let Some(word) = words.next() {
+        if !["--journal", "--patience", "--no-tentative", "--seeds"].contains(&word.as_str()) {
+            simulated.get_or_insert_with(|| word.clone());
+        }
         if word == "--night-watch" {
             o.settings.night_watch = true;
             continue;
@@ -85,7 +90,12 @@ fn options() -> Result<Options, String> {
             _ => return Err(format!("{word} {value} is not possible. See --help")),
         }
     }
-    Ok(o)
+    match simulated {
+        Some(word) if o.journal.is_some() => {
+            Err(format!("{word} is for simulations. --journal takes the settings and the memory of this computer. See --help"))
+        }
+        _ => Ok(o),
+    }
 }
 
 /// Runs every scenario with every seed. `result[scenario][seed]`.

@@ -47,6 +47,8 @@ def service():
         if os.path.exists(ROOT + "/socket") and batchli("status", code=None).returncode == 0:
             return process
         time.sleep(0.05)
+    process.kill()
+    process.wait()
     raise AssertionError("the service does not answer")
 
 
@@ -168,9 +170,19 @@ def long_log():
 
 
 def quiet_system_journal():
-    batchli("run", "--name", "quiet", "true {}", ":::", *map(str, range(5)))
+    batchli("run", "--name", "quiet", "--detach", "sleep 1; true {}", ":::", *map(str, range(5)))
+    # Other services, and earlier tests, have runs of the same number. This is the hash that `Service::unit` uses.
+    key = 0xcbf29ce484222325
+    for byte in (ROOT + "/state").encode():
+        key = (key ^ byte) * 0x100000001b3 % 2**64
+    unit = "batchli-%08x-r%s-i*" % (key % 2**32, run_number("quiet"))
+    for _ in range(300):
+        if subprocess.run(["systemctl", "--user", "list-units", "--no-legend", unit], capture_output=True).stdout:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("no unit is called " + unit)
     batchli("wait", "quiet", "--timeout", "40")
-    unit = "batchli-*-r%s-i*" % run_number("quiet")
     lines = subprocess.run(["journalctl", "--user", "-q", "--no-pager", "-o", "cat", "--since", "-2min", "-u", unit],
                            capture_output=True, text=True).stdout
     assert lines == "", lines
@@ -248,8 +260,9 @@ def main():
     threading.Thread(target=model.serve_forever, daemon=True).start()
     open(ROOT + "/config", "w").write("pool_memory=1500M\npool_cpus=8\nfirst_memory=100M\nreserve_disk=1G\nlog_limit=20M\n"
                                      "ai_queries=2\nai_context=20000\nai_server=http://127.0.0.1:%d\nai_listen=%s\n" % (model.server_port, GATE[7:]))
-    failed, process = 0, service()
+    failed, process = 0, None
     try:
+        process = service()
         parts = [items_and_results, single_command, memory_cap, time_limit, children_end_with_their_job, stop_and_kill, environment,
                  no_work_from_inside_a_job, ctrl_c,
                  long_log, delete, quiet_system_journal, ai_gate]
@@ -285,9 +298,11 @@ def main():
         failed += not good
         print("ok     " if good else "FAILED ", "the_service_is_killed", "" if good else (got, rows))
     finally:
-        process.kill()
-        process.wait()
-        subprocess.run(["systemctl", "--user", "stop", SLICE])
+        if process:
+            process.kill()
+            process.wait()
+        # Without the service there may be no slice either.
+        subprocess.run(["systemctl", "--user", "stop", SLICE], stderr=None if process else subprocess.DEVNULL)
         shutil.rmtree(ROOT)
         if failed:
             sys.exit(1)

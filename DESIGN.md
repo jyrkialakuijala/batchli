@@ -29,6 +29,8 @@ that:
 | Reserve | The rest, kept free for people, agents and the operating system |
 | Cap | A limit that the kernel enforces |
 | Grant | What the service asks a job to stay within, a little below the cap |
+| Reservation | A place kept for a large job that waits: a computer and a predicted start (6.3). It ends when the job starts |
+| Lease | How long a helper may go on with its jobs without hearing from the main computer: 300 s, renewed all the time (9) |
 
 ### The failure this answers
 
@@ -185,16 +187,18 @@ is a hash of the item's identity. `order` has the exact command, directory and v
 
 ## 3. Parts
 
+Parts with a stage in brackets do not exist yet, see section 13.
+
 | Part | Role |
 |---|---|
 | `batchli-core` | Protocol, scheduling rules, simulation. Pure: no clock, files, threads or system calls. |
 | `batchlid` | The service: admits, starts, measures, caps and stops jobs. |
-| `batchli-contain` | The small wrapper of section 5.4. It depends on almost nothing, because every agent command passes through it. |
+| `batchli-contain` (stage 1) | The small wrapper of section 5.4. It depends on almost nothing, because every agent command passes through it. |
 | `batchli` | Command line client. |
-| `batchli-timeline` | Timeline in the terminal, started by `batchli timeline`. |
-| `batchli-view` | Timeline as a page in the browser (WebAssembly). |
+| `batchli-top` | Allocations and progress in the terminal. With stage 4 also the timeline, then started by `batchli timeline` too. |
+| `batchli-view` | The same as a page in the browser (WebAssembly). |
 | `batchli-relay` | Serves that page on the local machine and relays its messages. |
-| `batchli-worker` | Optional crate for adaptive jobs: worker pool, progress lines, checkpoints. |
+| `batchli-worker` (stage 5) | Optional crate for adaptive jobs: worker pool, progress lines, checkpoints. |
 
 `batchli-core` maps (state, configuration, time, seed) to decisions. The same code schedules in the service, predicts in
 the viewer, and runs in tests over thousands of simulated days. Keeping it pure is the one structural decision that is
@@ -523,7 +527,7 @@ tentatively, outside the sum of the caps:
   in 2 s. It also tells of stalls that did not happen, so the guard compares the kernel's count of the stalled time, and it
   ends one job only if less than twice `least_free_memory` is available.
 - *What it brought:* 40 replays of the first recorded day, with submissions shifted by up to 60 s, had a mean wait for the
-  first start of 22 s instead of 102 s, and it was shorter in all of them. Work lost to kills was 27300 s instead of 24900 s.
+  first start of 22 s instead of 102 s, and it was shorter in all of them. Work lost to kills was 27600 s instead of 24900 s.
 
 ### 6.5 Timing measurements
 

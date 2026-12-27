@@ -220,6 +220,13 @@ batchli statistics --days 7                          # waits, unused memory, wro
 cargo run --release -p batchli-chaos -- --journal ~/.local/state/batchli/journal   # the same jobs under changed rules
 ```
 
+## Can an agent find out why a run failed?
+
+`bench/debugging/play.py` asks agents this about small invented programs, with and without the page
+[CLIENT.md](CLIENT.md). In the recorded 36 answers to three hard questions, by three models, all 18 with the page were
+right, and 17 of 18 without it. With the page they read a median of 3.6 kB of output, without it 6.4 kB. This is a small
+sample, it compares Batchli with no other tool, and one of the three programs was made harder afterwards.
+
 ## Documents
 
 | Document | Read it for |
