@@ -93,11 +93,11 @@ No administrator rights are needed. Every setting in `service/config.example` is
 cargo build --release
 install -m755 target/release/{batchli,batchlid,batchli-top} ~/.local/bin/
 mkdir -p ~/.config/batchli ~/.config/systemd/user
-cp service/batchlid.service service/batchli.slice ~/.config/systemd/user/
+cp service/batchlid.service service/batchlid-failed.service service/batchli.slice ~/.config/systemd/user/
 cp --update=none service/config.example ~/.config/batchli/config
 loginctl enable-linger                               # start at boot, not at login
 systemctl --user daemon-reload
-systemctl --user enable --now batchlid.service       # after an update: systemctl --user restart batchlid
+systemctl --user enable --now batchlid.service       # after an update or new settings: batchlid check && systemctl --user restart batchlid
 ```
 
 To watch the queue, run `batchli-top` in a terminal: memory, threads, progress, what waits and why, and what has ended.
@@ -152,6 +152,10 @@ sessions, and see every step: [CLIENT.md](CLIENT.md) has examples. Batchli limit
   Otherwise programs would give up.
 
 This queue and the one for computations do not wait for each other. `batchli status` and `batchli-top` show the queries.
+If the model falls silent in the middle of a query, the gate asks its server for `/health` every 30 s. After three questions without
+an answer the query fails and the next one gets its turn. A server that never answers questions during a query gets an hour,
+but it must answer one before the query, so a server that hangs already is noticed within 30 s.
+
 A restart of the service cuts the answers that are on their way; agent programs usually ask again.
 
 `ai/batchli-review FOLDER` puts a review of a project with [Lenses](https://github.com/jyrkialakuijala/lenses) into the
@@ -189,12 +193,16 @@ A shortage of memory should end jobs, not the queue:
   lowest value possible without administrator rights. While no jobs run, a program outside Batchli with the value 0 is
   chosen before the service only if it uses more than about 10 % of memory and swap.
 - **Jobs outlive the service.** If it ends, they go on; systemd starts it again, and it reads the queue from its journal
-  and takes over the running jobs.
+  and takes over the running jobs. The same happens if its main loop hangs for 5 minutes.
+- **The journal has a copy,** `journal.copy` beside it, made at each start and once an hour, after every line of the
+  journal was checked. If a part that was copied is damaged later, `batchlid repair` puts it right and keeps all newer
+  events. A message on the desktop tells you if the check finds damage. The copy is on the same disk.
 
 After 5 starts within 10 minutes systemd gives up. Running jobs then still finish, but no new ones start until you
-start the service by hand:
+start the service by hand. A message on the desktop tells you.
 
 ```
+batchlid check                                       # are the settings and the journal good?
 systemctl --user status batchlid                     # is it running, and if not, why
 systemctl --user reset-failed batchlid               # clear the count of failures
 systemctl --user start batchlid

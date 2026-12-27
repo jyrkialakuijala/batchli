@@ -1,6 +1,6 @@
 //! The append-only journal: the only truth about the queue. Each line starts with a hash of the rest.
 
-use crate::files::{at, sync_folder};
+use crate::files::{at, sync_folder, write_whole};
 use batchli_core::event::Event;
 use batchli_core::hash::hash64;
 use batchli_core::message::Message;
@@ -79,6 +79,64 @@ fn parse(bytes: &[u8], path: &Path) -> Result<(Vec<Event>, usize), String> {
 /// The events so far, without changing anything. The service may write at the same time.
 pub fn read(path: &Path) -> Result<Vec<Event>, String> {
     Ok(parse(&at(path, std::fs::read(path))?, path)?.0)
+}
+
+/// A second copy beside the journal, made now and then.
+pub fn copy_path(path: &Path) -> PathBuf {
+    path.with_extension("copy")
+}
+
+/// A path that does not exist yet, to keep something for people to look at.
+fn aside(path: &Path, what: &str) -> PathBuf {
+    let seconds = crate::computer::now() as u64;
+    (seconds..).map(|n| path.with_extension(format!("{what}-{n}"))).find(|p| !p.exists()).unwrap_or_default()
+}
+
+/// Read the whole journal again and copy it. So damage of the disk is found while the last good copy still exists: a
+/// damaged journal never replaces it.
+pub fn back_up(path: &Path) -> Result<(), String> {
+    let bytes = at(path, std::fs::read(path))?;
+    let (_, good) = parse(&bytes, path)?;
+    let copy = copy_path(path);
+    let old = match std::fs::read(&copy) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        other => at(&copy, other)?,
+    };
+    if old.len() == good && old == bytes[..good] {
+        return Ok(());
+    }
+    // Lines are only ever added. If this is another journal, somebody may still need the old one.
+    let mut other = None;
+    if !bytes[..good].starts_with(&old) {
+        let kept = aside(path, "copy");
+        at(&kept, std::fs::rename(&copy, &kept))?;
+        other = Some(format!("{} does not continue its copy, which is now in {}", path.display(), kept.display()));
+    }
+    write_whole(&copy, &bytes[..good], true)?;
+    other.map_or(Ok(()), Err)
+}
+
+/// Repair a damaged journal with the copy: up to its end the copy is right, and after that the journal. `check` tells
+/// whether events can follow each other. Changes nothing unless the result is complete. Returns what was done.
+pub fn repair(path: &Path, check: &dyn Fn(&[Event]) -> Result<(), String>) -> Result<String, String> {
+    let bytes = at(path, std::fs::read(path))?;
+    let sound = |b: &[u8]| parse(b, path).and_then(|(events, _)| check(&events).map(|()| events.len()));
+    let problem = match sound(&bytes) {
+        Ok(n) => return Ok(format!("nothing to repair: all {n} events are good")),
+        Err(e) => e,
+    };
+    let copy = copy_path(path);
+    let old = at(&copy, std::fs::read(&copy)).map_err(|e| format!("{problem}. There is no copy to repair it with: {e}"))?;
+    let known = sound(&old).map_err(|e| format!("{problem}. The copy does not help: {e}"))?;
+    let rest = bytes.get(old.len()..).ok_or_else(|| format!("{problem}. It is also shorter than its copy, {}, which has {known} good events", copy.display()))?;
+    let whole = [&old, rest].concat();
+    let n = sound(&whole).map_err(|e| {
+        format!("{e}. This is newer than the copy, {}, which has {known} good events. Nothing was changed", copy.display())
+    })?;
+    let kept = aside(path, "damaged");
+    write_whole(&kept, &bytes, true)?;
+    write_whole(path, &whole, true)?;
+    Ok(format!("repaired: all {n} events are good. The damaged journal is now in {}", kept.display()))
 }
 
 impl Journal {
@@ -253,6 +311,49 @@ mod tests {
         let e = Journal::open(&path).err().unwrap();
         assert!(e.contains("line 1"), "{e}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn the_copy_repairs_damage_and_nothing_else_replaces_it() {
+        let f = Folder::new();
+        let path = f.0.join("j");
+        let good = |_: &[Event]| Ok(());
+        let (mut j, _) = Journal::open(&path).unwrap();
+        j.append(&events(3)).unwrap();
+        back_up(&path).unwrap();
+        let copied = std::fs::read(copy_path(&path)).unwrap();
+        j.append(&events(2)).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        assert!(repair(&path, &good).unwrap().contains("nothing to repair"));
+
+        // Any damaged byte of what was copied can be repaired, and events after the copy stay.
+        for i in 0..copied.len() {
+            let mut bytes = whole.clone();
+            bytes[i] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(back_up(&path).unwrap_err().contains("damaged"));
+            assert_eq!(std::fs::read(copy_path(&path)).unwrap(), copied);
+            if i % 40 == 0 {
+                assert!(repair(&path, &good).unwrap().contains("all 5 events"));
+                assert_eq!(std::fs::read(&path).unwrap(), whole);
+            }
+        }
+
+        // Newer damage, or events that contradict each other, change nothing.
+        let mut bytes = whole.clone();
+        bytes[copied.len() + 5] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let e = repair(&path, &good).unwrap_err();
+        assert!(e.contains("line 4") && e.contains("3 good events"), "{e}");
+        assert!(repair(&path, &|_| Err("no".into())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // Another journal does not make the copy disappear.
+        std::fs::write(&path, "").unwrap();
+        let e = back_up(&path).unwrap_err();
+        let kept = std::fs::read_dir(&f.0).unwrap().flatten().find(|x| x.file_name().to_string_lossy().starts_with("j.copy-")).unwrap();
+        assert!(e.contains("does not continue"), "{e}");
+        assert_eq!(std::fs::read(kept.path()).unwrap(), copied);
     }
 
     #[test]

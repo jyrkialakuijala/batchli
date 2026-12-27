@@ -1,0 +1,7 @@
+# Started by batchlid.service when that has failed too often and stays down.
+[Unit]
+Description=Tell that Batchli has stopped
+
+[Service]
+Type=oneshot
+ExecStart=notify-send --app-name=Batchli --urgency=critical "Batchli has stopped" "Running jobs go on, but nothing new starts. To see why: systemctl --user status batchlid"

@@ -237,6 +237,11 @@ def main():
         time.sleep(0.5)
         process = service()
         time.sleep(1.2)
+        good = os.path.getsize(ROOT + "/state/journal.copy") > 0
+        checked = subprocess.run([TOOLS + "/batchlid", "check"], env=ENV, capture_output=True, text=True)
+        good = good and checked.returncode == 0 and "good" in checked.stdout
+        failed += not good
+        print("ok     " if good else "FAILED ", "the_journal_has_a_copy", "" if good else checked)
         good = "data: end" in query()
         failed += not good
         print("ok     " if good else "FAILED ", "the_gate_opens_again")

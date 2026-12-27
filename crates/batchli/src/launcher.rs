@@ -1,17 +1,23 @@
 //! Everything that touches control groups is behind `Launcher`. The real one asks the user's systemd manager.
 
+use crate::alive;
 use crate::computer::{cpu_seconds, needed_memory};
 use crate::guard::{Guard, Shot, Watched};
 use crate::job::Record;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Jobs that are started at the same time. systemd handles the requests one after another, but each takes several steps,
 /// and to wait for each job in turn would take most of the time of a run with short items.
 const STARTERS: usize = 8;
 /// Seconds between the request to stop and the kill.
 pub const GRACE: u32 = 30;
+/// Seconds that systemd has for an answer. Usually it takes a few hundredths of one.
+const PATIENCE: u32 = 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Launch {
@@ -86,13 +92,44 @@ fn in_parallel<T: Sync, R: Send>(all: &[T], threads: usize, work: impl Fn(&T) ->
     results.into_inner().map(|r| r.into_iter().flatten().collect()).unwrap_or_default()
 }
 
-fn call(program: &str, words: &[&str]) -> Result<String, String> {
-    let out = Command::new(program).args(words).stdin(Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
+/// Run a program for at most so many seconds. Nothing if that was not enough, or if it was killed: then what it was asked
+/// to do may still happen.
+pub fn call_within(seconds: u32, program: &str, words: &[&str]) -> Result<Option<String>, String> {
+    let wrong = |e: std::io::Error| format!("{program}: {e}");
+    let child = Command::new(program).args(words).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(wrong)?;
+    // This names the process also when its number is used again.
+    // SAFETY: both calls take and return plain numbers, and the descriptor is used only while `process` lives.
+    let process = unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as libc::c_int;
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
+    };
+    let (ended, end) = channel::<()>();
+    let out = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let end = end;
+            if let (Err(RecvTimeoutError::Timeout), Some(p)) = (end.recv_timeout(Duration::from_secs(seconds.into())), &process) {
+                // SAFETY: the descriptor is open, and no further information is passed.
+                unsafe { libc::syscall(libc::SYS_pidfd_send_signal, p.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) };
+            }
+        });
+        let out = child.wait_with_output();
+        drop(ended);
+        out
+    });
+    // The main loop waits for this, so it is not stuck.
+    alive::works();
+    let out = out.map_err(wrong)?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+    } else if out.status.code().is_none() {
+        Ok(None)
     } else {
         Err(format!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim()))
     }
+}
+
+fn call(program: &str, words: &[&str]) -> Result<String, String> {
+    call_within(PATIENCE, program, words)?.ok_or_else(|| format!("{program}: no answer within {PATIENCE} s"))
 }
 
 /// The value of one property in the output of `systemctl show`.
@@ -152,7 +189,9 @@ impl Launcher for Systemd {
         let this = &*self;
         in_parallel(launches, STARTERS, |launch| {
             let words = this.words(launch);
-            call("systemd-run", &words.iter().map(String::as_str).collect::<Vec<_>>()).map(drop)
+            // Without an answer it may have started or not. It counts as started: the next round finds out, and a second
+            // attempt beside a running one would be worse.
+            call_within(PATIENCE, "systemd-run", &words.iter().map(String::as_str).collect::<Vec<_>>()).map(drop)
         })
     }
 
@@ -216,6 +255,15 @@ impl Launcher for Systemd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_does_not_answer_is_given_up() {
+        let start = std::time::Instant::now();
+        assert_eq!(call_within(1, "sleep", &["20"]), Ok(None));
+        assert!(start.elapsed().as_secs() < 10);
+        assert_eq!(call_within(5, "echo", &["a b"]), Ok(Some("a b\n".into())));
+        assert!(call_within(5, "false", &[]).is_err() && call("no-such-program", &[]).is_err());
+    }
 
     #[test]
     fn every_job_has_a_hard_cap_and_no_swap() {

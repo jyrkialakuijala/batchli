@@ -666,7 +666,8 @@ Only the second can be compared with the old version, because a comparison needs
 - **If the service crashes, jobs continue.** The kernel holds their caps, and the restarted service adopts them through
   their control groups. Jobs write to files, not pipes, because a broken pipe would kill them.
 - **If the service fails**, systemd restarts it, with growing pauses. After five failures within 600 s it stays down and
-  sends the human one notification. Running jobs keep their caps meanwhile.
+  sends the human one notification. Running jobs keep their caps meanwhile. If its main loop reports nothing for 300 s,
+  systemd starts it again too. It never waits for systemd longer than 60 s.
 - **If the service is down, clients say so and fail.** They show its state and the command that shows its log. They
   never start the work uncapped instead.
 - **No crash loops.** Jobs that were running when the machine went down are `suspect` (5.5) and return one at a time,

@@ -1,15 +1,19 @@
 //! The socket, the clock and the main loop around `Service`.
 
+use crate::alive;
 use crate::computer;
 use crate::files::at;
 use crate::guard::Guard;
-use crate::launcher::Systemd;
+use crate::journal;
+use crate::launcher::{call_within, Systemd};
 use crate::log::{tell, Level};
 use crate::service::{error, Answer, Room, Service, Waiter};
 use crate::settings;
 use crate::wake;
+use batchli_core::event::Event;
 use batchli_core::message::Message;
 use batchli_core::schedule::Config;
+use batchli_core::state::State;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -17,11 +21,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The largest request: a million items of moderate length.
 const MAX_REQUEST: u64 = 1 << 28;
 const SLICE: &str = "batchli.slice";
+/// Seconds between copies of the journal.
+const COPY_PAUSE: f64 = 3600.0;
 
 fn folder(own: &str, base: &str, default: &str) -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os(own).filter(|p| !p.is_empty()) {
@@ -133,6 +140,41 @@ pub fn read_config() -> Result<Config, String> {
     settings::read(&text, defaults).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Whether these events can follow each other.
+fn replay(events: &[Event]) -> Result<(), String> {
+    let mut state = State::default();
+    events.iter().enumerate().try_for_each(|(i, e)| state.apply(e).map_err(|e| format!("the journal contradicts itself at event {}: {e}", i + 1)))
+}
+
+/// Whether the service could start with the settings and the journal as they are now. It may run meanwhile.
+pub fn check() -> Result<String, String> {
+    read_config()?;
+    let path = root()?.join("journal");
+    let events = if path.exists() { journal::read(&path)? } else { Vec::new() };
+    replay(&events)?;
+    Ok(format!("the settings and the journal are good ({} events)", events.len()))
+}
+
+pub fn repair() -> Result<String, String> {
+    let root = root()?;
+    let _lock = lock(&root).map_err(|e| format!("{e}. Stop it first: systemctl --user stop batchlid"))?;
+    journal::repair(&root.join("journal"), &replay)
+}
+
+/// Print a result for a person, and return the exit code.
+pub fn report(result: Result<String, String>) -> i32 {
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("batchlid: {e}");
+            1
+        }
+    }
+}
+
 pub fn main() -> i32 {
     match run() {
         Ok(()) => 0,
@@ -164,7 +206,8 @@ fn run() -> Result<(), String> {
         }
     }
     launcher.cap_all(config.most_together(computer::memory("MemTotal")?))?;
-    let mut service = Service::open(&root, config, launcher, &computer::boot()?, program.parent().map(Path::to_path_buf))?;
+    let mut service = Service::open(&root, config, launcher, &computer::boot()?, program.parent().map(Path::to_path_buf))
+        .map_err(|e| if e.contains("journal") { format!("{e}. See: batchlid repair") } else { e })?;
 
     let version = env!("CARGO_PKG_VERSION");
     service.ai.open(&service.config.ai_listen);
@@ -191,9 +234,29 @@ fn run() -> Result<(), String> {
         }
     });
 
+    alive::ready();
+    let mut copy_at = f64::NEG_INFINITY;
+    let copy_problem = Arc::new(Mutex::new(String::new()));
     let mut waiters: Vec<(Waiter, Sender<Message>)> = Vec::new();
     let mut trouble = String::new();
     loop {
+        alive::works();
+        if computer::now() >= copy_at {
+            copy_at = computer::now() + COPY_PAUSE;
+            let (path, before) = (root.join("journal"), copy_problem.clone());
+            std::thread::spawn(move || {
+                let problem = journal::back_up(&path).err().unwrap_or_default();
+                let mut before = before.lock().unwrap_or_else(|e| e.into_inner());
+                // Told once, not every hour. The service goes on, but its next start may fail.
+                if !problem.is_empty() && *before != problem {
+                    let text = format!("no new copy of the journal: {problem}");
+                    tell(Level::Error, &text);
+                    let words = ["--app-name=Batchli", "--urgency=critical", "Batchli's journal has a problem", &text];
+                    let _ = call_within(10, "notify-send", &words);
+                }
+                *before = problem;
+            });
+        }
         // Jobs are measured often enough to see a short peak; an idle service sleeps longer.
         let pause = if service.busy() && trouble.is_empty() { 0.25 } else { 1.0 };
         let first = match requests.recv_timeout(Duration::from_secs_f64(pause)) {

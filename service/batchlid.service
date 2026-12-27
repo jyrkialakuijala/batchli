@@ -2,10 +2,20 @@
 Description=Batchli, a small batch system for people and AI agents
 StartLimitIntervalSec=600
 StartLimitBurst=5
+# After that it stays down, and this tells you.
+OnFailure=batchlid-failed.service
 
 [Service]
+Type=notify
+TimeoutStartSec=300
+# Its main loop reports about four times a second. If it hangs, it is started again, and the jobs go on meanwhile.
+WatchdogSec=300
+# A copy of its memory could contain keys.
+LimitCORE=0
 ExecStart=%h/.local/bin/batchlid
 Restart=on-failure
+# OnFailure is for the last failure only, not for those that a new start follows.
+RestartMode=direct
 RestartSec=2
 RestartSteps=5
 RestartMaxDelaySec=60

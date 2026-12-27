@@ -11,9 +11,11 @@ use crate::log::{tell, Level};
 use batchli_core::schedule::Config;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,12 @@ const TAIL: usize = 1 << 13;
 const LONGEST: [&str; 4] = ["max_tokens", "max_completion_tokens", "max_output_tokens", "n_predict"];
 /// So long a client hears nothing before it gets a sign of life. Many give up after some minutes.
 const SILENCE: Duration = Duration::from_secs(15);
+/// After so long a silence of the model the gate asks whether it is still there, and again after the same time.
+const ASK: Duration = Duration::from_secs(30);
+/// So many questions in a row without an answer mean that it is not.
+const MISSED: u32 = 3;
+/// Longer than this no query is silent, whatever the model says about itself.
+const LONGEST_SILENCE: Duration = Duration::from_secs(3600);
 /// Bytes of a query for each token, before any answer has told the true number. It rather counts too many tokens.
 const BYTES_PER_TOKEN: f64 = 3.0;
 /// The part that each answer has in the learned value.
@@ -112,6 +120,11 @@ pub struct Gate {
     context: u64,
     /// Host and port of the model, if there is one.
     server: String,
+    /// See `ASK`.
+    ask: Duration,
+    /// Whether the model was seen to answer other requests during a query. Some servers do one thing at a time: then
+    /// their silence means nothing.
+    talks: AtomicBool,
     inner: Mutex<Inner>,
     changed: Condvar,
 }
@@ -136,6 +149,8 @@ impl Gate {
             queries: config.ai_queries as usize,
             context: config.ai_context,
             server: config.ai_server.clone(),
+            ask: ASK,
+            talks: AtomicBool::new(false),
             inner: Mutex::new(inner),
             changed: Condvar::new(),
         })
@@ -285,6 +300,9 @@ impl Gate {
             let turn = self.enter(who, body.len(), longest, &mut || client.waits(streams));
             // Nobody is there to be told.
             let Some(turn) = turn else { return Ok(()) };
+            if !self.reacts(&mut || client.waits(streams)) {
+                return if gone(&client.stream) { Ok(()) } else { Err(self.gave_up(format!("it takes connections, but did not react {MISSED} times"))) };
+            }
             Some(turn)
         } else {
             None
@@ -292,21 +310,26 @@ impl Gate {
         self.forward(client, &head, &body, streams, turn.as_ref().map(|t| t.id))
     }
 
+    /// Before a query, as long as it is not known whether the model answers anything during one: a model that has nothing to
+    /// do must answer. Otherwise one that hangs already could keep the first query for `LONGEST_SILENCE`.
+    fn reacts(&self, alive: &mut dyn FnMut() -> bool) -> bool {
+        if self.talks.load(Ordering::Relaxed) || self.counts().0 > 1 {
+            return true;
+        }
+        // Without a connection the query itself will tell the reason.
+        (0..MISSED).any(|_| alive() && health(&self.server, self.ask) != Ok(false))
+    }
+
+    fn gave_up(&self, why: String) -> (u16, String) {
+        let problem = format!("the AI model at {} does not answer: {why}", self.server);
+        tell(Level::Warning, &problem);
+        (502, problem)
+    }
+
     fn forward(&self, client: &mut Client, head: &Head, body: &[u8], streams: bool, id: Option<u64>) -> Result<(), (u16, String)> {
         let far = |e: String| (502, format!("the AI model at {} does not answer: {e}", self.server));
-        let addresses: Vec<SocketAddr> = self.server.to_socket_addrs().map_err(|e| far(e.to_string()))?.collect();
-        let mut error = "no address".to_string();
-        let mut server = None;
-        for address in addresses {
-            match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
-                Ok(s) => {
-                    server = Some(s);
-                    break;
-                }
-                Err(e) => error = e.to_string(),
-            }
-        }
-        let mut server = server.ok_or_else(|| far(error))?;
+        let mut server = connect(&self.server).map_err(far)?;
+        keep_alive(&server);
         let _ = server.set_nodelay(true);
         let _ = server.set_write_timeout(Some(Duration::from_secs(60)));
         // So often it is noticed that the client has gone. The model then stops too, since this closes the connection.
@@ -314,11 +337,18 @@ impl Gate {
         server.write_all(&head.for_server(&self.server, body.len())).and_then(|()| server.write_all(body)).map_err(|e| far(e.to_string()))?;
 
         // The model says nothing while it reads a long query.
-        let (text, rest) = match read_head(&mut server, &mut || !client.waits(streams)) {
+        let mut pulse = Pulse::new(self);
+        let mut lost = None;
+        let begin = read_head(&mut server, &mut || {
+            lost = pulse.lost();
+            lost.is_some() || !client.waits(streams)
+        });
+        let (text, rest) = match begin {
             Ok(x) => x,
             Err(_) if gone(&client.stream) => return Ok(()),
-            Err(e) => return Err(far(e)),
+            Err(e) => return Err(self.gave_up(lost.unwrap_or(e))),
         };
+        pulse.heard();
         let answer = Head::read(&text).map_err(far)?;
         let good = answer.first.split(' ').nth(1) == Some("200");
         if streams && good && !client.begun && !client.wait_more() {
@@ -362,6 +392,11 @@ impl Gate {
                 match server.read(&mut buffer) {
                     Ok(n) => break n,
                     Err(e) if quiet(&e) => {
+                        if let Some(why) = pulse.lost() {
+                            let problem = self.gave_up(why);
+                            // In the middle of an answer that is not a stream, only the end of the connection can tell it.
+                            return if client.begun { Err(problem) } else { Ok(()) };
+                        }
                         // A comment may only stand between two events.
                         let between = streams && client.begun && good && (tail.is_empty() || tail.ends_with(b"\n\n"));
                         if !client.waits(between) {
@@ -375,6 +410,7 @@ impl Gate {
             if n == 0 {
                 break;
             }
+            pulse.heard();
             piece = buffer[..n].to_vec();
         }
         if client.begun && !good {
@@ -384,6 +420,85 @@ impl Gate {
             self.learn(body.len(), tokens);
         }
         Ok(())
+    }
+}
+
+fn connect(server: &str) -> Result<TcpStream, String> {
+    let mut error = "no address".to_string();
+    for address in server.to_socket_addrs().map_err(|e| e.to_string())? {
+        match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+            Ok(s) => return Ok(s),
+            Err(e) => error = e.to_string(),
+        }
+    }
+    Err(error)
+}
+
+/// Whether the model answers a small request, no matter what. An error if there is not even a connection.
+fn health(server: &str, limit: Duration) -> Result<bool, String> {
+    let mut stream = connect(server)?;
+    let limit = Some(limit.min(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(limit);
+    let _ = stream.set_write_timeout(limit);
+    let ask = format!("GET /health HTTP/1.1\r\nHost: {server}\r\nConnection: close\r\n\r\n");
+    let mut buffer = [0; 1 << 12];
+    let answered = stream.write_all(ask.as_bytes()).is_ok() && matches!(stream.read(&mut buffer), Ok(n) if n > 0);
+    // Take the rest too, or the model would see a broken connection.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let rest = (0..16).take_while(|_| answered && matches!(stream.read(&mut buffer), Ok(n) if n > 0));
+    rest.for_each(drop);
+    Ok(answered)
+}
+
+/// Finds out whether a silent model still works on a query. Otherwise a computer that was switched off would keep the turn
+/// for ever, because the client gets signs of life and does not give up either.
+struct Pulse<'a> {
+    gate: &'a Gate,
+    heard: Instant,
+    asked: Instant,
+    missed: u32,
+    /// The answer to a first question, as long as it is not known whether the model answers any during a query.
+    first: Option<Receiver<bool>>,
+}
+
+impl<'a> Pulse<'a> {
+    fn new(gate: &'a Gate) -> Self {
+        let first = (!gate.talks.load(Ordering::Relaxed)).then(|| {
+            let (tell, first) = channel();
+            let (server, limit) = (gate.server.clone(), gate.ask);
+            // Beside the query, which must not wait for this.
+            let _ = std::thread::Builder::new().spawn(move || tell.send(health(&server, limit) == Ok(true)));
+            first
+        });
+        Pulse { gate, heard: Instant::now(), asked: Instant::now(), missed: 0, first }
+    }
+
+    fn heard(&mut self) {
+        (self.heard, self.asked, self.missed) = (Instant::now(), Instant::now(), 0);
+    }
+
+    /// Called about once a second while nothing comes. Tells why there is no hope any more.
+    fn lost(&mut self) -> Option<String> {
+        if self.heard.elapsed() >= LONGEST_SILENCE {
+            return Some(format!("nothing came for {} s", LONGEST_SILENCE.as_secs()));
+        }
+        // The query has not ended, so the model answered during it.
+        if self.first.as_ref().is_some_and(|f| f.try_recv() == Ok(true)) {
+            self.gate.talks.store(true, Ordering::Relaxed);
+        }
+        if self.asked.elapsed() < self.gate.ask {
+            return None;
+        }
+        match health(&self.gate.server, self.gate.ask) {
+            Ok(true) => {
+                self.gate.talks.store(true, Ordering::Relaxed);
+                self.missed = 0;
+            }
+            Ok(false) if !self.gate.talks.load(Ordering::Relaxed) => self.missed = 0,
+            Ok(false) | Err(_) => self.missed += 1,
+        }
+        self.asked = Instant::now();
+        (self.missed >= MISSED).then(|| format!("it stopped in the middle of a query, and did not react {MISSED} times"))
     }
 }
 
@@ -438,6 +553,16 @@ fn number_after(text: &[u8], key: &str) -> Option<u64> {
     let text = String::from_utf8_lossy(text);
     let digits: String = text.rsplit_once(key)?.1.trim_start().chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
+}
+
+/// Let the kernel ask now and then whether the other end still knows this connection. After a restart it does not.
+fn keep_alive(stream: &TcpStream) {
+    let settings =
+        [(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1), (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 30), (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10), (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 6)];
+    for (level, name, value) in settings {
+        // SAFETY: the value is one valid integer of the given size, and the descriptor is open while `stream` lives.
+        unsafe { libc::setsockopt(stream.as_raw_fd(), level, name, (&raw const value).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+    }
 }
 
 fn quiet(e: &std::io::Error) -> bool {
@@ -677,12 +802,15 @@ fn parent(pid: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::mpsc::Sender;
 
     fn gate(queries: u32, context: u64, server: &str) -> Arc<Gate> {
         let mut c = Config::for_computer(100 << 30, 32, 0);
         (c.ai_queries, c.ai_context, c.ai_server) = (queries, context, server.to_string());
-        Gate::new(&c)
+        let g = Gate::new(&c);
+        // Then it asks nothing before a query.
+        g.talks.store(true, Ordering::Relaxed);
+        g
     }
     fn until(what: impl Fn() -> bool) {
         let start = Instant::now();
@@ -857,6 +985,78 @@ mod tests {
         let answer = through(&g, false, ask);
         let wait = ": please wait\n\n";
         assert!(answer.ends_with(&format!("\r\n\r\n{wait}data: 1\n\n{wait}data: 23\n\n")), "{answer}");
+    }
+
+    /// A model that takes a query, sends `begin` and is silent for ever. It answers so many questions about its health.
+    fn silent(begin: &'static str, answers: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut held, mut left) = (Vec::new(), answers);
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let mut text = [0; 4];
+                let _ = s.read_exact(&mut text);
+                if &text == b"POST" {
+                    s.write_all(begin.as_bytes()).unwrap();
+                } else if left > 0 {
+                    left -= 1;
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n");
+                }
+                held.push(s);
+            }
+        });
+        address
+    }
+    fn impatient(server: &str) -> Arc<Gate> {
+        let mut g = gate(1, 0, server);
+        Arc::get_mut(&mut g).unwrap().ask = Duration::from_millis(300);
+        g.talks.store(false, Ordering::Relaxed);
+        g
+    }
+    const STREAM: &str = "POST /v1/messages HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"stream\":true}";
+
+    #[test]
+    fn a_model_that_stops_loses_the_query_and_the_next_one_gets_its_turn() {
+        for begin in ["", "HTTP/1.1 200 OK\r\n\r\ndata: a\n\n"] {
+            // It answers before the query, and once during it.
+            let g = impatient(&silent(begin, 2));
+            let got = through(&g, true, STREAM);
+            assert!(got.contains("does not answer") && got.contains("data: {\"error\""), "{got}");
+            assert_eq!(got.contains("data: a\n"), !begin.is_empty());
+            assert_eq!(g.counts(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_model_that_hangs_already_gets_no_query() {
+        let g = impatient(&silent("HTTP/1.1 200 OK\r\n\r\ndata: a\n\n", 0));
+        let start = Instant::now();
+        let got = through(&g, true, STREAM);
+        assert!(got.contains("takes connections") && !got.contains("data: a\n"), "{got}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(g.counts(), (0, 0));
+        // While another query runs its silence means nothing.
+        let g2 = gate(2, 0, "x:1");
+        g2.talks.store(false, Ordering::Relaxed);
+        let _b = g2.enter(Who::default(), 1, None, &mut || true);
+        let _c = g2.enter(Who::default(), 1, None, &mut || true);
+        assert!(g2.reacts(&mut || false));
+    }
+
+    #[test]
+    fn a_model_that_only_works_quietly_is_left_alone() {
+        // One answers questions meanwhile, the other never did.
+        for answers in [1000, 0] {
+            let g = impatient(&silent("", answers));
+            let mut pulse = Pulse::new(&g);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                assert_eq!(pulse.lost(), None);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(g.talks.load(Ordering::Relaxed), answers > 0);
+        }
     }
 
     #[test]
