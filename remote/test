@@ -47,6 +47,25 @@ there=$(echo "$t"/home/.cache/remote-cargo/*)
 [[ -f $there/source/src/later.rs && ! -e $there/source/notes.txt ]] || fail "wrong files"
 ok "build, names with spaces and quotes, untracked files"
 
+echo outside >"$t/private.txt"
+ln -s ../../private.txt src/untracked.rs
+ln -s ../private.txt tracked.txt
+ln -s "$t/project/src/later.rs" absolute.txt
+ln -s 'a b' inside
+ln -s .. up
+git add tracked.txt absolute.txt inside
+run build || fail "build with links"
+has "a link out of the project: src/untracked.rs"; has "a link out of the project: tracked.txt"; has "a link out of the project: absolute.txt"
+[[ -L $there/source/inside && ! -L $there/source/src/untracked.rs && ! -L $there/source/tracked.txt && ! -L $there/source/absolute.txt ]] ||
+    fail "wrong links"
+for f in src/untracked.rs up/private.txt; do
+    ! run --also "$f" build || fail "--also $f was accepted"
+    has "is outside the project"
+done
+git rm -qf --cached tracked.txt absolute.txt inside
+rm src/untracked.rs tracked.txt absolute.txt inside up
+ok "links out of the project are not sent"
+
 run build || fail "second build"
 ! grep -q Compiling "$t/out" || fail "compiled again without a change"
 ok "nothing changed, nothing compiled"

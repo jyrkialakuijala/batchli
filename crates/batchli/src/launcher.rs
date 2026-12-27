@@ -92,24 +92,35 @@ fn in_parallel<T: Sync, R: Send>(all: &[T], threads: usize, work: impl Fn(&T) ->
     results.into_inner().map(|r| r.into_iter().flatten().collect()).unwrap_or_default()
 }
 
+/// Kill a child that has not been waited for. Without a descriptor its number must do: it stays reserved until then.
+fn end_process(process: Option<&OwnedFd>, number: libc::pid_t) {
+    // SAFETY: both calls take plain numbers. The descriptor is open, and no further information is passed.
+    unsafe {
+        match process {
+            Some(p) => drop(libc::syscall(libc::SYS_pidfd_send_signal, p.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0)),
+            None => drop(libc::kill(number, libc::SIGKILL)),
+        }
+    }
+}
+
 /// Run a program for at most so many seconds. Nothing if that was not enough, or if it was killed: then what it was asked
 /// to do may still happen.
 pub fn call_within(seconds: u32, program: &str, words: &[&str]) -> Result<Option<String>, String> {
     let wrong = |e: std::io::Error| format!("{program}: {e}");
     let child = Command::new(program).args(words).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(wrong)?;
-    // This names the process also when its number is used again.
+    // This names the process also when its number is used again. An error if too many files are open, for example.
+    let number = child.id() as libc::pid_t;
     // SAFETY: both calls take and return plain numbers, and the descriptor is used only while `process` lives.
     let process = unsafe {
-        let fd = libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as libc::c_int;
+        let fd = libc::syscall(libc::SYS_pidfd_open, number, 0) as libc::c_int;
         (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
     };
     let (ended, end) = channel::<()>();
     let out = std::thread::scope(|scope| {
         scope.spawn(|| {
             let end = end;
-            if let (Err(RecvTimeoutError::Timeout), Some(p)) = (end.recv_timeout(Duration::from_secs(seconds.into())), &process) {
-                // SAFETY: the descriptor is open, and no further information is passed.
-                unsafe { libc::syscall(libc::SYS_pidfd_send_signal, p.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) };
+            if let Err(RecvTimeoutError::Timeout) = end.recv_timeout(Duration::from_secs(seconds.into())) {
+                end_process(process.as_ref(), number);
             }
         });
         let out = child.wait_with_output();
@@ -263,6 +274,14 @@ mod tests {
         assert!(start.elapsed().as_secs() < 10);
         assert_eq!(call_within(5, "echo", &["a b"]), Ok(Some("a b\n".into())));
         assert!(call_within(5, "false", &[]).is_err() && call("no-such-program", &[]).is_err());
+    }
+
+    #[test]
+    fn a_program_can_be_ended_without_a_descriptor() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = Command::new("sleep").arg("20").spawn().unwrap();
+        end_process(None, child.id() as libc::pid_t);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]

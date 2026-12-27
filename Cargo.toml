@@ -5,4 +5,5 @@ members = ["crates/batchli-core", "crates/batchli", "crates/batchli-view", "crat
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.82"
 license = "Apache-2.0"

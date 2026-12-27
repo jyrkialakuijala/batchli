@@ -9,7 +9,9 @@ Nothing is installed, and everything that was started is removed at the end. Ind
 import concurrent.futures as cf
 import http.server
 import os
+import pty
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -96,9 +98,40 @@ def environment():
     done = batchli("run", "--name", "env", "--env", "MINE", "echo \"$MINE $SECRET\"; batchli run true || echo refused",
                    env={"MINE": "a b", "SECRET": "s"})
     assert done.stdout == "a b \nrefused\n", done.stdout
+    assert "problem=a program that runs under Batchli cannot start or wait for other work" in done.stderr, done.stderr
     # The service looks a few times a second.
     time.sleep(2)
     assert not os.path.exists(ROOT + "/state/secrets/%s" % run_number("env"))
+
+
+def no_work_from_inside_a_job():
+    """All three commands are refused for this reason, before anybody is asked: there is no service at this socket."""
+    for words in (["run", "true"], ["wait", "x"], ["rerun", "x"]):
+        done = batchli(*words, env={"BATCHLI_JOB": "1/1", "BATCHLI_SOCKET": ROOT + "/none"}, code=2)
+        assert done.stderr.startswith("problem=a program that runs under Batchli cannot start or wait"), done.stderr
+
+
+def ctrl_c():
+    """Ctrl-C stops the version that is followed, although a newer one has the same name."""
+    main, side = pty.openpty()
+    process = subprocess.Popen([TOOLS + "/batchli", "run", "--name", "followed", "sleep", "100"], env=ENV, cwd=ROOT, stdin=side,
+                               stdout=side, stderr=side, start_new_session=True)
+    for _ in range(100):
+        if "name=followed" in open(ROOT + "/state/log").read():
+            break
+        time.sleep(0.1)
+    # So that it has installed its handler.
+    time.sleep(1)
+    newer = batchli("rerun", "followed").fields
+    assert newer["generation"] == "2", newer
+    os.kill(process.pid, signal.SIGINT)
+    assert process.wait(20) != 0
+    os.close(main)
+    os.close(side)
+    held = [line for line in open(ROOT + "/state/journal") if "Ctrl-C" in line]
+    assert len(held) == 1 and "run=" + run_number("followed") in held[0].rstrip("\n").split("\t"), held
+    assert batchli("results", "followed").fields["state"] in ("running", "waiting")
+    batchli("kill", "followed")
 
 
 def run_number(name):
@@ -218,6 +251,7 @@ def main():
     failed, process = 0, service()
     try:
         parts = [items_and_results, single_command, memory_cap, time_limit, children_end_with_their_job, stop_and_kill, environment,
+                 no_work_from_inside_a_job, ctrl_c,
                  long_log, delete, quiet_system_journal, ai_gate]
         chosen = sys.argv[1:]
         parts = [p for p in parts if not chosen or p.__name__ in chosen]

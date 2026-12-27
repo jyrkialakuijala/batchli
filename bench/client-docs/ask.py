@@ -4,18 +4,23 @@
     ask.py OUT.jsonl [--doc FILE] [--tasks FILE] [--samples 5] [--models haiku,sonnet,opus]
 
 A model named pi:PROVIDER/MODEL is asked through the Pi agent, one question set at a time, for example a local model.
-The agents see no settings, tools or files of this computer. Existing answers in OUT are kept and not asked again."""
+The agents see no settings, tools or files of this computer. Existing answers in OUT are kept and not asked again. Each row
+names the documentation and the tasks by a hash, and answers to others are never mixed into one file."""
 import argparse
 import concurrent.futures as cf
+import hashlib
 import json
 import os
-import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from replies import claude_reply, find_object  # noqa: E402
+
 SYSTEM = "You are a coding agent working in a Linux shell. Answer only with the requested structure."
 INTRO = ("batchli is a small batch system for one Linux workstation shared by several agents. You hand it programs, and "
          "it queues them and runs as many at once as the computer can carry.\n\n")
@@ -34,18 +39,7 @@ def ask_pi(model, prompt, tasks):
             ["pi", "-p", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files",
              "--no-prompt-templates", "--no-approve", "--thinking", "low", "--model", model, "--system-prompt", SYSTEM],
             input=prompt, capture_output=True, text=True, cwd=empty, timeout=900)
-    return parse_object(done.stdout, tasks, done.stderr)
-
-
-def parse_object(text, tasks, error=""):
-    found = re.search(r"\{.*\}", text, re.S)
-    if not found:
-        raise RuntimeError("no JSON object: " + (text + error)[-300:])
-    answers = json.loads(found.group())
-    missing = [key for key in tasks if not isinstance(answers.get(key), str)]
-    if missing:
-        raise RuntimeError("no answer for " + ", ".join(missing))
-    return {key: answers[key] for key in tasks}
+    return find_object(done.stdout, tasks, done.stderr)
 
 
 def ask(model, sample, doc, tasks):
@@ -61,12 +55,27 @@ def ask(model, sample, doc, tasks):
             ["claude", "-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--model", model,
              "--system-prompt", SYSTEM, "--output-format", "json", "--json-schema", json.dumps(schema)],
             input=prompt, capture_output=True, text=True, cwd=empty, timeout=400)
-    reply = json.loads(done.stdout)
-    answers = reply.get("structured_output")
-    if not isinstance(answers, dict):
-        raise RuntimeError(str(reply.get("result"))[:300])
+    answers, reply = claude_reply(done, tasks)
     return {"model": model, "sample": sample, "models_used": list(reply.get("modelUsage", {})), "answers": answers,
             "cost": reply.get("total_cost_usd", 0), "seconds": round(time.time() - start)}
+
+
+def asked(doc, tasks):
+    """Names what the agents were shown, so that answers about another text are not taken for answers about this one."""
+    short = lambda text: hashlib.sha256(text.encode()).hexdigest()[:16]
+    return {"doc": short(doc) if doc else "none", "tasks": short(json.dumps(tasks, sort_keys=True))}
+
+
+def existing(path, shown):
+    """The model and sample of each answer in a file. An error if they are about something else."""
+    if not os.path.exists(path):
+        return set()
+    rows = [json.loads(line) for line in open(path)]
+    others = [r for r in rows if r.get("asked") != shown]
+    if others:
+        raise SystemExit("%s has %d answers about another documentation or other tasks (%s, now %s). Use a new file." % (
+            path, len(others), others[0].get("asked", "not recorded"), shown))
+    return {(r["model"], r["sample"]) for r in rows}
 
 
 def main():
@@ -79,14 +88,16 @@ def main():
     options = parser.parse_args()
     tasks = json.load(open(options.tasks))
     doc = open(options.doc).read() if options.doc else ""
-    have = {(r["model"], r["sample"]) for r in map(json.loads, open(options.out))} if os.path.exists(options.out) else set()
-    todo = [(m, s) for s in range(options.samples) for m in options.models.split(",") if (m, s) not in have]
+    shown = asked(doc, tasks)
+    have = existing(options.out, shown)
+    models = list(dict.fromkeys(options.models.split(",")))
+    todo = [(m, s) for s in range(options.samples) for m in models if (m, s) not in have]
     start, cost, failed = time.time(), 0.0, 0
     with cf.ThreadPoolExecutor(8) as pool, open(options.out, "a") as out:
         jobs = {pool.submit(ask, m, s, doc, tasks): (m, s) for m, s in todo}
         for number, job in enumerate(cf.as_completed(jobs), 1):
             try:
-                row = job.result()
+                row = dict(job.result(), asked=shown)
                 cost += row["cost"]
                 out.write(json.dumps(row) + "\n")
                 out.flush()

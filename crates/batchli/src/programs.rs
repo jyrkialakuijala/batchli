@@ -25,7 +25,9 @@ pub fn store(root: &Path, program: &str, directory: &Path, search: &str) -> Resu
         let shell_word = ["cd", "source", "export", "."].contains(&program);
         return if found {
             Ok(Program::default())
-        } else if shell_word || directory.join(program).is_file() {
+        } else if shell_word {
+            Err(format!("{program:?} is a word of the shell, not a program. Quote the whole line: batchli run '{program} ... && ./prog'"))
+        } else if directory.join(program).is_file() {
             Err(format!("there is no program {program:?} in PATH. For a file here write ./{program}"))
         } else {
             Err(format!("there is no program {program:?} in PATH"))
@@ -113,6 +115,11 @@ mod tests {
         assert!(store(&f.0, "./none", &f.0, "").unwrap_err().contains("none"));
         assert!(store(&f.0, "plain", &f.0, "/usr/bin:/bin").unwrap_err().contains("./plain"));
         assert!(store(&f.0, "no-such-program", &f.0, "/usr/bin:/bin").is_err());
+        for word in ["cd", "source", "export", "."] {
+            // Some systems have a program with this name, but not in this folder.
+            let e = store(&f.0, word, &f.0, f.0.to_str().unwrap()).unwrap_err();
+            assert!(e.contains("word of the shell") && !e.contains(&format!("./{word}")), "{e}");
+        }
         assert_eq!(store(&f.0, "sh", &f.0, "/usr/bin:/bin").unwrap(), Program::default());
     }
 }

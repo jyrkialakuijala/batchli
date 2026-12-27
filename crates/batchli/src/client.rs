@@ -1,7 +1,7 @@
 //! The command line client.
 
 use crate::files::tail;
-use crate::server::{receive, socket};
+use crate::server::{receive, socket, MAX_REQUEST};
 use batchli_core::arguments::{parse, Command, Run};
 use batchli_core::event::{push_limits, push_template, COLUMN};
 use batchli_core::items::{expand, quote, Item};
@@ -115,7 +115,12 @@ fn ask(m: &Message) -> Result<Message, String> {
     let mut stream = UnixStream::connect(&path).map_err(|e| {
         format!("the service does not answer ({e}). Nothing was started. See: systemctl --user status batchlid")
     })?;
-    stream.write_all(m.encode().as_bytes()).map_err(|e| format!("the service closed the connection: {e}"))?;
+    let text = m.encode();
+    if text.len() as u64 > MAX_REQUEST {
+        let size = text.len();
+        return Err(format!("this request has {size} bytes, and the service takes at most {MAX_REQUEST}. Nothing was started. Give fewer or shorter items"));
+    }
+    stream.write_all(text.as_bytes()).map_err(|e| format!("the service closed the connection: {e}"))?;
     receive(&stream).map_err(|e| format!("the service ended the connection: {e}. See: batchli status"))
 }
 
@@ -315,6 +320,7 @@ fn submit(run: Run) -> Result<i32, String> {
     }
     for file in &run.send {
         std::fs::metadata(file).map_err(|e| format!("--send {file}: {e}"))?;
+        eprintln!("batchli: --send {file} has no effect yet, because all jobs run on this computer");
     }
     let c = caller()?;
     let mut m = Message::new("run").with("project", c.project).with("directory", c.directory).with("submitter", c.submitter);
@@ -392,7 +398,8 @@ fn follow(submitted: &Message) -> Result<i32, String> {
         if INTERRUPTED.load(Ordering::Relaxed) && !stopping {
             stopping = true;
             let c = caller()?;
-            let stop = Message::new("stop").with("name", name).with("project", c.project).with("submitter", c.submitter);
+            // By now the name may belong to a newer version.
+            let stop = Message::new("stop").with("name", name).with("run", run).with("project", c.project).with("submitter", c.submitter);
             show(&ask(&stop.with("reason", "Ctrl-C"))?);
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -431,8 +438,10 @@ fn finish(name: &str, look: &Message) -> i32 {
 }
 
 /// Shorten program output for a reader who pays for every word: of a line that was overwritten, as by a progress bar, only
-/// the last state, repeated lines once, and at most the last `most` bytes in whole lines.
-fn compact(text: &str, most: usize) -> String {
+/// the last state, repeated lines once, and at most the last `most` bytes in whole lines. If the text is only the end of a
+/// file (`cut`), the counts of repeated lines say so.
+fn compact(text: &str, most: usize, cut: bool) -> String {
+    let part = if cut { format!(" in the last {LOG_READ} bytes") } else { String::new() };
     let mut lines: Vec<(String, usize)> = Vec::new();
     for line in text.lines() {
         let line = printable(line.trim_end_matches('\r').rsplit('\r').next().unwrap_or(""), false);
@@ -444,7 +453,7 @@ fn compact(text: &str, most: usize) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut size = 0;
     for (line, count) in lines.into_iter().rev() {
-        let mut line = if count > 1 { format!("{line}  [{count} times]\n") } else { line + "\n" };
+        let mut line = if count > 1 { format!("{line}  [{count} times{part}]\n") } else { line + "\n" };
         if out.is_empty() && line.len() > most {
             // One endless line: its end is better than nothing.
             let start = (line.len() - most..line.len()).find(|&i| line.is_char_boundary(i)).unwrap_or(0);
@@ -468,7 +477,7 @@ fn logs(m: &Message) -> Result<i32, String> {
         let path = folder.join(name);
         let Ok((text, cut)) = tail(&path, LOG_READ) else { continue };
         let size = std::fs::metadata(&path).map_or(0, |i| i.len());
-        let shown = compact(&text, LOG_SHOWN);
+        let shown = compact(&text, LOG_SHOWN, cut);
         if size > 0 {
             let part = if cut || text.len() > LOG_SHOWN { "the end of " } else { "" };
             print!("--- {name}: {part}{size} bytes in {}\n{shown}", path.display());
@@ -542,15 +551,16 @@ mod tests {
 
     #[test]
     fn output_is_shortened_for_agents() {
-        assert_eq!(compact("a\nb\n", 100), "a\nb\n");
-        assert_eq!(compact("", 100), "");
-        assert_eq!(compact("1%\r2%\r100%\r\ndone", 100), "100%\ndone\n");
-        assert_eq!(compact("w\nw\nw\nx\nw\n", 100), "w  [3 times]\nx\nw\n");
-        assert_eq!(compact("first\nsecond\nthird\n", 13), "second\nthird\n", "whole lines from the end");
-        assert_eq!(compact(&"ä".repeat(100), 10).chars().filter(|c| *c == 'ä').count(), 4);
-        assert_eq!(compact("\x1b[31mred\n", 100), "\\x1b[31mred\n");
+        assert_eq!(compact("a\nb\n", 100, false), "a\nb\n");
+        assert_eq!(compact("", 100, false), "");
+        assert_eq!(compact("1%\r2%\r100%\r\ndone", 100, false), "100%\ndone\n");
+        assert_eq!(compact("w\nw\nw\nx\nw\n", 100, false), "w  [3 times]\nx\nw\n");
+        assert_eq!(compact("first\nsecond\nthird\n", 13, false), "second\nthird\n", "whole lines from the end");
+        assert_eq!(compact(&"ä".repeat(100), 10, false).chars().filter(|c| *c == 'ä').count(), 4);
+        assert_eq!(compact("\x1b[31mred\n", 100, false), "\\x1b[31mred\n");
+        assert_eq!(compact("w\nw\nx\n", 100, true), "w  [2 times in the last 262144 bytes]\nx\n");
         let many: String = (0..100_000).map(|i| format!("step {i}\n")).collect();
-        let got = compact(&many, LOG_SHOWN);
+        let got = compact(&many, LOG_SHOWN, false);
         assert!(got.len() <= LOG_SHOWN && got.ends_with("step 99999\n"));
     }
 

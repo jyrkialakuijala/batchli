@@ -3,6 +3,7 @@ name = "batchli"
 description = "A small batch system for one Linux workstation, for people and AI agents."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lib]

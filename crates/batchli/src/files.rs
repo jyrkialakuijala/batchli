@@ -2,8 +2,10 @@
 
 use batchli_core::hash::{hash64, item_key};
 use batchli_core::state::Run;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Adds the path to an error message.
@@ -42,16 +44,20 @@ pub fn tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), length > limit))
 }
 
-/// The disk space of everything in a folder, without following links.
+/// The disk space of everything in a folder, without following links. A file with several names there counts once.
 pub fn disk_size(folder: &Path) -> u64 {
-    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    entries
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => disk_size(&e.path()),
-            Ok(m) => std::os::unix::fs::MetadataExt::blocks(&m) * 512,
-            Err(_) => 0,
-        })
-        .sum()
+    fn add(folder: &Path, seen: &mut HashSet<(u64, u64)>) -> u64 {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        entries
+            .map(|e| match e.metadata() {
+                Ok(m) if m.is_dir() => add(&e.path(), seen),
+                Ok(m) if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) => 0,
+                Ok(m) => m.blocks() * 512,
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    add(folder, &mut HashSet::new())
 }
 
 /// `<root>/projects/<project>-<hash>/<name>/g<generation>`. The hash tells projects with equal folder names apart.
@@ -67,16 +73,20 @@ pub fn item_folder(root: &Path, run: &Run, item: u32) -> PathBuf {
     run_folder(root, run).join(item_name(&item.text(), &item.key))
 }
 
+/// Characters of the key in the name of a folder.
+const KEY_PART: usize = 16;
+
 /// The folder name of an item: its text, so that agents recognize it in a listing and in what grep prints. A part of the
-/// key follows when the text alone is not a good name or occurs more than once.
+/// key follows when the text alone is not a good name, occurs more than once, or could be such a name of another item.
 fn item_name(text: &str, key: &str) -> String {
     let good = |c: char| c.is_ascii_alphanumeric() || "._-=,+".contains(c);
     let plain = !text.is_empty() && text.len() <= 60 && text.chars().all(good) && !text.starts_with(['.', '-']);
-    if plain && !text.starts_with("log") && !text.starts_with("results") && key == item_key(text, 0) {
+    let has_key = text.rsplit_once('_').is_some_and(|(_, k)| k.len() == KEY_PART && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    if plain && !has_key && !text.starts_with("log") && !text.starts_with("results") && key == item_key(text, 0) {
         return text.to_string();
     }
     let name: String = text.chars().map(|c| if good(c) { c } else { '_' }).take(60).collect();
-    format!("{}_{}", name.trim_start_matches(['.', '-']), &key[..16.min(key.len())])
+    format!("{}_{}", name.trim_start_matches(['.', '-']), &key[..KEY_PART.min(key.len())])
 }
 
 pub fn attempt_folder(root: &Path, run: &Run, item: u32, attempt: u32) -> PathBuf {
@@ -144,8 +154,27 @@ mod tests {
         }
         assert_ne!(named("17", 0), named("17", 1), "a repeated line");
         assert_ne!(named("a b", 0), named("a/b", 0));
+        // The name that one item gets is the text of another.
+        let taken = named("a b", 0);
+        assert!(named(&taken, 0) != taken && named(&taken, 0).starts_with(&taken));
+        assert_eq!(named("x_0123456789abcde", 0), "x_0123456789abcde", "one digit less");
         let long = "ä/".repeat(1000);
         assert!(named(&long, 0).len() < 100 && !named(&long, 0).contains('/'));
+    }
+
+    #[test]
+    fn a_file_with_several_names_takes_its_space_once() {
+        let f = Folder::new();
+        fs::create_dir(f.0.join("below")).unwrap();
+        fs::write(f.0.join("one"), vec![1; 100_000]).unwrap();
+        let size = disk_size(&f.0);
+        assert!(size >= 100_000);
+        for name in ["two", "below/three"] {
+            fs::hard_link(f.0.join("one"), f.0.join(name)).unwrap();
+        }
+        assert_eq!(disk_size(&f.0), size);
+        fs::write(f.0.join("other"), vec![1; 100_000]).unwrap();
+        assert_eq!(disk_size(&f.0), 2 * size);
     }
 
     #[test]

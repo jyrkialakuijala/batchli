@@ -87,7 +87,7 @@ A day like this can be replayed under other rules, see [Statistics](#statistics-
 
 ## Install
 
-No administrator rights are needed. Every setting in `service/config.example` is optional.
+No administrator rights are needed. Building needs Rust 1.82 or newer. Every setting in `service/config.example` is optional.
 
 ```
 cargo build --release
@@ -146,12 +146,13 @@ sessions, and see every step: [CLIENT.md](CLIENT.md) has examples. Batchli limit
 - **A query waits when there are too many, or too much context together.** It counts with its own length and the longest answer
   that it allows (`max_tokens`), or with everything if it sets no limit. Its length in tokens is estimated from its bytes, and
   the estimate learns from the numbers that the model reports.
-- **Everybody gets a turn.** Turns go around between the runs of the queue and those who ask directly, people first, so a
-  review with a hundred questions does not hold up a single one. Who asks is seen from the process at the other end.
+- **Everybody gets a turn.** Turns go around between the runs of the queue and those who ask directly, so a review with
+  a hundred questions does not hold up a single one. People go first, but while agents wait, not twice in a row. Who asks is seen from the process at the other end.
 - **Who waits gets a sign of life** every 15 seconds, also while the model reads a long query, if the answer is a stream.
   Otherwise programs would give up.
 
-This queue and the one for computations do not wait for each other. `batchli status` and `batchli-top` show the queries.
+This queue and the one for computations do not wait for each other. `batchli status` and `batchli-top` show the queries,
+or why there is no gate, for example because another program has its port.
 If the model falls silent in the middle of a query, the gate asks its server for `/health` every 30 s. After three questions without
 an answer the query fails and the next one gets its turn. A server that never answers questions during a query gets an hour,
 but it must answer one before the query, so a server that hangs already is noticed within 30 s.
@@ -227,7 +228,7 @@ cargo run --release -p batchli-chaos -- --journal ~/.local/state/batchli/journal
 | [INTRODUCTION.md](INTRODUCTION.md) | Why this exists, what it is not, and what makes it hard |
 | [DESIGN.md](DESIGN.md) | How it will work, what exists already, the order of building it, and the open questions |
 | [LATER.md](LATER.md) | Macs, and borrowing a computer from a local AI model |
-| Reviews [1](docs/review-2026-12-24-disposition.md) and [2](docs/review-2026-12-24-b-disposition.md) | What 25 and 30 expert viewpoints found, and what was done about it |
+| Reviews [1](docs/review-2026-12-24-disposition.md), [2](docs/review-2026-12-24-b-disposition.md) and [3](docs/review-2026-12-27-disposition.md) | What 25, 30 and 25 expert viewpoints found, the last ones in the code, and what was done about it |
 
 ## Plan
 
@@ -245,6 +246,7 @@ The design was reviewed twice with [Lenses](https://github.com/jyrkialakuijala/l
 many narrow expert viewpoints and turns what they find into a prioritized list of work. Before the first line of code,
 25 and then 30 viewpoints reported 195 findings, which came down to 117 problems. What was done about each is in the
 [first](docs/review-2026-12-24-disposition.md) and [second](docs/review-2026-12-24-b-disposition.md) disposition.
+A third review read the code: 40 problems, in the [third](docs/review-2026-12-27-disposition.md) disposition.
 
 ## Taking part
 

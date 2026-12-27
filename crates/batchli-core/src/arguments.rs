@@ -361,6 +361,7 @@ pub fn parse(words: &[String]) -> Result<Command, Refusal> {
                     "Use: batchli stop NAME (can be resumed) or batchli kill NAME (for good)"
                 }
                 "output" | "log" | "cat" | "show" => "Use: batchli logs NAME ITEM",
+                "result" if rest.first().is_some_and(|w| w.starts_with("--") || w.contains('=')) => "Inside a job, write: batchli report score=0.91",
                 "peek" | "result" | "partial" | "progress" => "Use: batchli results NAME",
                 "ai" | "pi" | "ask" | "llm" | "model" => "Use the agent program itself: pi -p 'QUESTION' < /dev/null. Batchli limits its queries",
                 "replace" | "swap" => "Use: batchli update NAME --program ./prog",
@@ -685,6 +686,9 @@ mod tests {
             (&["replace", "s7", "--program", "./g"], "update"),
             (&["wait", "s7", "--done", "50"], "--count"),
             (&["report", "--score", "0.9"], "score=0.91"),
+            (&["result", "--score", "0.91"], "batchli report score=0.91"),
+            (&["result", "score=0.91"], "batchli report score=0.91"),
+            (&["result", "s7"], "batchli results"),
             (&["update", "s7", "--", "./g", "--seed"], "--program ./g"),
             (&["rerun", "s7", "--name", "s8", "--program", "./g"], "compared"),
             (&["after", "s7", "./e"], "--after"),

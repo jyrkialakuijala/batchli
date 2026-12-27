@@ -25,7 +25,7 @@ batchli results NAME                                    # results so far, compar
 | Start after another | `run --after NAME ...` |
 | Free disk space | `delete NAME --old`: the files of all but the newest version. `delete NAME`: of all. Results stay |
 | Limit | `--timeout 10m` for each item, `-j 4` |
-| Need | `--gpus 1`, `--cpus 8`, `--send FILE` (a file the program reads), `--exclusive` (to measure speed) |
+| Need | `--gpus 1`, `--cpus 8`, `--send FILE` (a file the program reads; no effect yet, as all jobs run on this computer), `--exclusive` (to measure speed) |
 
 To grep: `~/.local/state/batchli/projects/PROJECT-*/NAME/g1/` has `log` (starts, ends with `cause=`, and why), `results.tsv`,
 and for each item `ITEM/a1/stdout` and `stderr`. `g2` is the second version, `a2` the second attempt.

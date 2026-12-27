@@ -151,23 +151,32 @@ find_project() {
     folder=".cache/remote-cargo/$(basename "$top" | tr -c 'A-Za-z0-9\n' -)-$(printf %s "$(hostname):$top" | sha256sum | cut -c1-12)"
 }
 
+# Whether a file of the project is what it seems, and no link to something outside. A link is copied as a link, and what it
+# names may exist there too. An absolute one never means the copy of the project.
+stays_inside() {
+    [[ ! -L $top/$1 || $(readlink "$top/$1") != /* ]] || return 1
+    [[ $(realpath -m "$top/$1") == "$(realpath "$top")"/* ]]
+}
+
 # What belongs to the project, each name ended by a 0.
 list_files() {
     local f skipped=()
     while IFS= read -rd '' f; do
         # Deleted, but not yet in git.
-        [[ -e $top/$f || -L $top/$f ]] && printf '%s\0' "$f"
+        [[ -e $top/$f || -L $top/$f ]] || continue
+        if stays_inside "$f"; then printf '%s\0' "$f"; else say "not sent, because it is a link out of the project: $f"; fi
     done < <(git -C "$top" ls-files -z)
     while IFS= read -rd '' f; do
         case $f in
-            *.rs | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock) printf '%s\0' "$f" ;;
+            *.rs | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock)
+                if stays_inside "$f"; then printf '%s\0' "$f"; else say "not sent, because it is a link out of the project: $f"; fi ;;
             *) skipped+=("$f") ;;
         esac
     done < <(git -C "$top" ls-files -zo --exclude-standard)
     for f in "${also[@]}"; do
         [[ -f $f ]] || die "--also $f: no such file"
         f=$(realpath -s --relative-to="$top" "$f")
-        [[ $f != ../* ]] || die "--also $f is outside the project"
+        { [[ $f != ../* ]] && stays_inside "$f"; } || die "--also $f is outside the project"
         printf '%s\0' "$f"
     done
     for f in "${skipped[@]}"; do

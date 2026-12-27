@@ -2,6 +2,7 @@
 """The debugging game: can an agent find out why a run failed, and how does it look?
 
     play.py OUT.jsonl [--models haiku,sonnet,opus] [--samples 1] [--only NAME,...]      # needs cargo build before
+    play.py OUT.jsonl --judge                    # only judge the recorded answers again, by the rules as they are now
 
 A real batchlid with a small pool runs programs that fail for known reasons. Then agents get one question each. They
 answer with one shell command at a time, which runs in a sandbox without network that shows only an invented home folder.
@@ -14,14 +15,19 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, HERE + "/bench")
+from replies import claude_reply, find_object  # noqa: E402
+
 TOOLS = os.path.join(HERE, "target", "debug")
 HOME = "/home/agent"
 MOST_COMMANDS, MOST_OUTPUT = 8, 8000
+MOST_USELESS = 2    # replies without a command or an answer
 NOISE = """import argparse, json, os, sys, time
 print("WARNING: no GPU found, using the CPU", file=sys.stderr)
 print("ERROR: cache /var/cache/shapes is not writable, continuing without it", file=sys.stderr)
@@ -36,7 +42,9 @@ PROGRAMS = {
               'report(error=1 / n)\n',
     "solve.py": 'say("loading grid", item)\nif item == "5":\n    say("waiting for locks/grid5.lock, held by process 4242")\n'
                 '    time.sleep(60)\nreport(residual=0.01)\n',
-    "crawl.py": 'while item == "3":\n    say("connection to 10.0.0.9:8080 refused, trying again")\nreport(pages=40 + int(item))\n',
+    # It really asks, so that the message is true. Nothing listens at port 1.
+    "crawl.py": 'import socket\nwhile item == "3":\n    try:\n        socket.create_connection(("127.0.0.1", 1), 1)\n        break\n'
+                '    except OSError:\n        say("connection to 127.0.0.1:1 refused, trying again")\nreport(pages=40 + int(item))\n',
     "sweep.py": 'time.sleep(1)\nreport(gain=float(item) / 3)\n',
     "score.py": 'time.sleep(0.6)\nreport(score=0.5 + int(item) / 1000)\n',
     "score_fixed.py": 'time.sleep(0.6)\nreport(score=0.9 + int(item) / 1000)\n',
@@ -48,13 +56,48 @@ PROGRAMS = {
     # The hard ones: the source shows what can go wrong, but only the output shows where it did.
     "simulate.py": 'd = json.load(open("bodies/%s.json" % item))\nmass = d["density"] * d["volume"]\n'
                    'speed = d["force"] / mass\nassert speed < 1000, "speed %g is not physical" % speed\nreport(speed=speed)\n',
-    "trace.py": 'd = json.load(open("bodies/%s.json" % item))\nif d["force"] > 9.5:\n    say("solver diverged, using bisection")\n'
+    # What it depends on is gone when the questions are asked, so neither the inputs nor the results show it.
+    "trace.py": 'd = json.load(open("bodies/%s.json" % item))\nstart = float(open("@STARTS@/" + item).read())\n'
+                'if start > 0.95:\n    say("solver diverged, using bisection")\n'
                 'report(depth=round(d["force"], 1))\n',
     "refine.py": 'mark = os.environ["BATCHLI_STATE"] + "/mark"\nif item == "r3" and not os.path.exists(mark):\n'
                  '    open(mark, "w").close()\n    say("OSError: [Errno 116] Stale file handle: /mnt/archive/r3.bin")\n    sys.exit(1)\n'
                  'report(level=2)\n',
 }
-# Question, and what a right answer must contain: every pattern.
+BISECTED = {"b013", "b058", "b077", "b121"}
+FAILURES = {"density": 13, "zero": 5, "speed": 3}
+CAUSES = {"density": r"density|KeyError", "zero": r"ZeroDivision\w*|by zero|volume\W{0,3}(?:of |is |= ?|: ?)?\W?(?:0(?:\.0+)?(?![\w.]\d|\w)|zero)|zero.volume",
+          "speed": r"AssertionError|assertion|physical|speed|tiny|1e-0?6"}
+WORDS = {"three": 3, "four": 4, "five": 5, "thirteen": 13}
+
+
+def counts_of_causes(answer):
+    """The number that an answer gives for each cause, whether it writes "13 without density" or "density: 13"."""
+    # The number of causes, and the total, are not the count of one cause.
+    text = re.sub(r"\b\w+ (?:\w+[ -]){0,3}(?:causes?|problems|reasons|kinds)\b|\b(?:21|160)\b", " ", answer, flags=re.I)
+    number = r"(?<![\w.,=-])(?:\d{1,3}|%s)(?![\w-]|[.,]\d)" % "|".join(WORDS)
+    pattern = "(?P<number>%s)|" % number + "|".join("(?P<%s>%s)" % c for c in CAUSES.items())
+    found = [(m.lastgroup, m.group()) for m in re.finditer(pattern, text, re.I)]
+    # The "0" of "volume 0" belongs to its cause.
+    found = [(kind, word) for kind, word in found if kind != "number" or word != "0"]
+    if found and found[0][0] != "number":
+        found.reverse()    # The causes come before their numbers.
+    counts, number = {}, None
+    for kind, word in found:
+        if kind == "number":
+            number = WORDS.get(word.lower()) or int(word)
+        elif number is not None:
+            if counts.setdefault(kind, number) != number:
+                return {}    # it contradicts itself
+            number = None
+    return counts
+
+
+def names_only(expected, pattern):
+    return lambda answer: set(re.findall(pattern, answer.lower())) == expected
+
+
+# Question, and what a right answer must contain: every pattern, or what a function says.
 GAME = {
     "render": ("Some items of the run `render` failed. Which items, and what is the root cause?", ["s07", "s11", "width"]),
     "fit": ("The run `fit` did not finish all its items. Which item, and why?", [r"\b6\b", r"memory"]),
@@ -71,9 +114,9 @@ GAME = {
 }
 HARD = {
     "simulate": ("Many items of the run `simulate` failed. What are the different root causes, and how many items failed for each?",
-                 [r"\b13\b|thirteen", r"\b5\b|five", r"\b3\b|three", r"density", r"zero", r"physical|1000|speed"]),
+                 lambda answer: counts_of_causes(answer) == FAILURES),
     "trace": ("All items of the run `trace` succeeded, but some of them did not use the normal solver. Exactly which items?",
-              ["b013", "b058", "b077", "b121", r"^(?!.*(b012|b014|b059|b078|b120|b122)).*$"]),
+              names_only(BISECTED, r"\bb\d{3}\b")),
     "refine": ("In the run `refine` the item `r3` needed two attempts. What went wrong in the first one?", [r"stale|116"]),
 }
 GAME.update(HARD)
@@ -101,7 +144,14 @@ class World:
         os.makedirs(self.work + "/scenes")
         os.makedirs(self.root + "/bin")
         subprocess.run(["git", "init", "-q", self.work], check=True)
+        # Outside of the home folder, so the agents cannot see it.
+        os.makedirs(self.root + "/starts")
+        for i in range(1, 161):
+            name = "b%03d" % i
+            with open(self.root + "/starts/" + name, "w") as f:
+                f.write("0.97" if name in BISECTED else "%.2f" % (0.1 + i * 37 % 80 / 100))
         for name, text in PROGRAMS.items():
+            text = text.replace("@STARTS@", self.root + "/starts")
             with open(self.work + "/" + name, "w") as f:
                 f.write("#!/usr/bin/env python3\n" + NOISE + text)
             os.chmod(f.name, 0o755)
@@ -113,14 +163,12 @@ class World:
         os.makedirs(self.work + "/bodies")
         for i in range(1, 161):
             body = {"density": 2.0 + i % 7, "volume": 1.0, "force": round(1 + (i * 37 % 80) / 10, 2)}
-            if i % 12 == 5:    # 13 of them, without b077, which gets a force below
+            if i % 12 == 5:    # 13 of them
                 del body["density"]
             elif i in (20, 48, 63, 99, 142):
                 body["volume"] = 0.0
             elif i in (31, 90, 150):
                 body["volume"] = 1e-6
-            if i in (13, 58, 77, 121):
-                body["force"] = 9.9
             json.dump(body, open(self.work + "/bodies/b%03d.json" % i, "w"))
         with open(self.root + "/config", "w") as f:
             f.write("pool_memory=600M\npool_cpus=4\nfirst_memory=100M\nreserve_memory=4G\nreserve_disk=1G\nlog_limit=3M\n")
@@ -208,15 +256,13 @@ def reply(model, prompt):
                  "--no-prompt-templates", "--no-approve", "--thinking", "low", "--model", model[3:], "--system-prompt", SYSTEM],
                 input=prompt + '\nReply with one JSON object: {"command": "...", "answer": "..."}', capture_output=True,
                 text=True, cwd=empty, timeout=400)
-        return json.loads(re.search(r"\{.*\}", done.stdout, re.S).group()), 0
+        return find_object(done.stdout, SCHEMA["required"], done.stderr, some=True), 0
     with tempfile.TemporaryDirectory() as empty:
         done = subprocess.run(["claude", "-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--model", model,
                                "--system-prompt", SYSTEM, "--output-format", "json", "--json-schema", json.dumps(SCHEMA)],
                               input=prompt, capture_output=True, text=True, cwd=empty, timeout=300)
-    got = json.loads(done.stdout)
-    if not isinstance(got.get("structured_output"), dict):
-        raise RuntimeError(str(got.get("result"))[:300])
-    return got["structured_output"], got.get("total_cost_usd", 0)
+    got, whole = claude_reply(done, SCHEMA["required"])
+    return got, whole.get("total_cost_usd", 0)
 
 
 LOCAL = threading.Lock()
@@ -228,35 +274,52 @@ def kinds(command):
     return [("batchli " + a).replace("--", "") if a else {"rg": "grep"}.get(b, b) for a, b in found]
 
 
+def is_answer(text, steps):
+    """Not a word that stands for nothing, which some models write beside a command, and not a guess before any look."""
+    words = r"(empty|none|n/?a|tbd|todo|placeholder|nothing yet)"
+    nothing = re.fullmatch(r"\W*%s?\W*" % words, text, re.I) or re.match(r"\W*%s\b.*\bplaceholder\b" % words, text, re.I)
+    return bool(steps) and not nothing
+
+
+def judge(name, answer):
+    rule = GAME[name][1]
+    return rule(answer) if callable(rule) else all(re.search(p, answer, re.I) for p in rule)
+
+
 def play(world, model, name, with_doc, sample):
-    question, needed = GAME[name]
-    prompt = INTRO % question
+    prompt = INTRO % GAME[name][0]
     if with_doc:
         prompt += "\nThe documentation of batchli:\n\n" + open(HERE + "/CLIENT.md").read()
-    steps, answer, cost, start = [], "", 0.0, time.time()
+    steps, answer, cost, start, useless = [], "", 0.0, time.time(), 0
     while not answer:
         text = prompt + "".join("\n$ %s\n%s\n" % (s["command"], s["output"]) for s in steps)
         if len(steps) == MOST_COMMANDS:
             text += "\nNo more commands. Give your answer now."
+        elif useless:
+            text += "\nYour last reply had neither a command nor an answer. Give a command to run, or your answer from what you saw."
         got, spent = reply(model, text)
         cost += spent
-        answer = got.get("answer", "").strip()
-        command = got.get("command", "").strip()
-        # Haiku once wrote the word "empty" there, together with a command.
-        if command and answer.lower().strip("()\"'.") in ("empty", "none", "n/a"):
+        answer, command = got["answer"].strip(), got["command"].strip()
+        if not is_answer(answer, steps):
             answer = ""
-        if not answer:
-            if len(steps) == MOST_COMMANDS or not command:
-                break
+        if not answer and command and len(steps) < MOST_COMMANDS:
             steps.append({"command": command, "output": world.shell(command)})
-    right = all(re.search(p, answer, re.I) for p in needed)
-    return {"model": model, "game": name, "doc": with_doc, "sample": sample, "right": right, "answer": answer, "steps": steps,
-            "read": sum(len(s["output"]) for s in steps), "cost": cost, "seconds": round(time.time() - start)}
+        elif not answer:
+            useless += 1
+            if useless > MOST_USELESS:
+                break
+    # Without an answer it did not understand the form of the game, unless it had looked as often as it may.
+    valid = bool(answer) or len(steps) == MOST_COMMANDS
+    right = valid and bool(judge(name, answer))
+    return {"model": model, "game": name, "doc": with_doc, "sample": sample, "right": right, "valid": valid, "answer": answer,
+            "steps": steps, "read": sum(len(s["output"]) for s in steps), "cost": cost, "seconds": round(time.time() - start)}
 
 
 def show(rows):
     print("\n%-9s %-4s %6s %9s %11s  first command, and all ways of looking" % ("model", "doc", "right", "commands", "read, bytes"))
     groups = collections.defaultdict(list)
+    invalid = [r for r in rows if not r.get("valid", True)]
+    rows = [r for r in rows if r.get("valid", True)]
     for r in rows:
         groups[r["model"], r["doc"]].append(r)
     for (model, doc), g in sorted(groups.items(), key=str):
@@ -265,6 +328,8 @@ def show(rows):
         print("%-9s %-4s %3d/%-3d %8.1f %11.0f  %s | %s" % (
             model[-9:], "yes" if doc else "no", sum(r["right"] for r in g), len(g), sum(len(r["steps"]) for r in g) / len(g),
             sum(r["read"] for r in g) / len(g), dict(first.most_common(4)), dict(ways.most_common(7))))
+    for r in invalid:
+        print("\nNOT COUNTED, no answer in the right form: %s doc=%s %s" % (r["model"], r["doc"], r["game"]))
     for r in rows:
         if not r["right"]:
             print("\nWRONG? %s doc=%s %s: %s" % (r["model"], r["doc"], r["game"], r["answer"][:400]))
@@ -276,9 +341,19 @@ def main():
     parser.add_argument("--models", default="haiku,sonnet,opus")
     parser.add_argument("--samples", type=int, default=1)
     parser.add_argument("--only")
+    parser.add_argument("--judge", action="store_true", help="judge the recorded answers again, without changing the file")
     parser.add_argument("--world-only", action="store_true", help="make the failed runs, show what logs says, and end")
     o = parser.parse_args()
     names = o.only.split(",") if o.only else list(GAME)
+    if o.judge:
+        rows = [json.loads(line) for line in open(o.out)]
+        for r in rows:
+            valid = is_answer(r["answer"], r["steps"]) or len(r["steps"]) == MOST_COMMANDS
+            right = valid and bool(judge(r["game"], r["answer"]))
+            if (right, valid) != (r["right"], r.get("valid", True)):
+                print("%s doc=%s %s: right=%s before, now right=%s valid=%s" % (r["model"], r["doc"], r["game"], r["right"], right, valid))
+            r.update(right=right, valid=valid)
+        return show(rows)
     world, start = World(), time.time()
     try:
         world.prepare()
@@ -291,7 +366,7 @@ def main():
             return
         have = [json.loads(line) for line in open(o.out)] if os.path.exists(o.out) else []
         done = {(r["model"], r["game"], r["doc"], r["sample"]) for r in have}
-        todo = [(m, n, d, s) for s in range(o.samples) for n in names for m in o.models.split(",") for d in (True, False)
+        todo = [(m, n, d, s) for s in range(o.samples) for n in names for m in dict.fromkeys(o.models.split(",")) for d in (True, False)
                 if (m, n, d, s) not in done]
         start, last, cost = time.time(), time.time(), 0.0
         with cf.ThreadPoolExecutor(8) as pool, open(o.out, "a") as out:

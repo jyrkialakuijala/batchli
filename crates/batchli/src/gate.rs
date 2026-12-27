@@ -7,11 +7,12 @@
 
 use crate::client::{project_of, submitter};
 use crate::computer;
+use crate::json;
 use crate::log::{tell, Level};
 use batchli_core::schedule::Config;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,17 +95,22 @@ struct Inner {
     /// When each group got its last turn, as a count.
     served: HashMap<String, u64>,
     count: u64,
+    /// Whether the last turn went to a person while an agent waited.
+    person_before_agent: bool,
     bytes_per_token: f64,
+    /// Why there is no gate, although the settings ask for one.
+    problem: Option<String>,
 }
 
 impl Inner {
     /// Who is next: the group with the fewest running queries, then people, then the group that has waited the longest for
-    /// its turn. So a review with a hundred questions does not hold up a single one.
+    /// its turn. So a review with a hundred questions does not hold up a single one. After a person who went before an agent
+    /// it is the turn of the agents, or a person with many questions would hold them up for ever.
     fn next(&self) -> Option<&Query> {
         let score = |q: &Query| {
             let group = q.who.group();
             let has = self.running.iter().filter(|r| r.who.group() == group).count();
-            (has, q.who.submitter != "human", self.served.get(&group).copied().unwrap_or(0), q.id)
+            (has, (q.who.submitter == "human") == self.person_before_agent, self.served.get(&group).copied().unwrap_or(0), q.id)
         };
         self.waiting.iter().min_by_key(|q| score(q))
     }
@@ -144,7 +150,7 @@ impl Drop for Turn<'_> {
 
 impl Gate {
     pub fn new(config: &Config) -> Arc<Self> {
-        let inner = Inner { running: Vec::new(), waiting: Vec::new(), served: HashMap::new(), count: 0, bytes_per_token: BYTES_PER_TOKEN };
+        let inner = Inner { running: Vec::new(), waiting: Vec::new(), served: HashMap::new(), count: 0, person_before_agent: false, bytes_per_token: BYTES_PER_TOKEN, problem: None };
         Arc::new(Gate {
             queries: config.ai_queries as usize,
             context: config.ai_context,
@@ -192,6 +198,7 @@ impl Gate {
         }
         let at = inner.waiting.iter().position(|q| q.id == id)?;
         let mut q = inner.waiting.remove(at);
+        inner.person_before_agent = q.who.submitter == "human" && inner.waiting.iter().any(|w| w.who.submitter != "human");
         q.since = computer::now();
         inner.count += 1;
         if inner.served.len() >= GROUPS {
@@ -234,6 +241,9 @@ impl Gate {
             return Vec::new();
         }
         let inner = self.lock();
+        if let Some(problem) = &inner.problem {
+            return vec![("ai_problem".into(), problem.clone())];
+        }
         let limits = format!("queries={} context_limit={}", self.queries, self.context);
         let count = format!("running={} waiting={} context={} {limits}", inner.running.len(), inner.waiting.len(), inner.context(self.context));
         let running = inner.running.iter().map(|q| q.line("running", self.context, now));
@@ -252,7 +262,11 @@ impl Gate {
                 std::thread::spawn(move || gate.listen(&listener));
             }
             // The queue of jobs works without it.
-            Err(e) => tell(Level::Error, &format!("no gate for the AI model at {listen}: {e}")),
+            Err(e) => {
+                let problem = format!("no gate for the AI model at {listen}: {e}. When it is free: systemctl --user restart batchlid");
+                tell(Level::Error, &problem);
+                self.lock().problem = Some(problem);
+            }
         }
     }
 
@@ -292,11 +306,9 @@ impl Gate {
         let body = head.body(&mut rest, &mut client.stream).map_err(bad)?;
         let path = head.first.split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("");
         let works = head.first.starts_with("POST ") && WORK.contains(&path.trim_end_matches('/').rsplit('/').next().unwrap_or(""));
-        let streams = works && (has(&body, b"\"stream\":true") || has(&body, b"\"stream\": true"));
+        let (streams, longest) = if works { wishes(&body) } else { (false, None) };
         let turn = if works {
             let who = who(&client.stream);
-            // If several are given, the largest one counts.
-            let longest = LONGEST.iter().filter_map(|k| number_after(&body, &format!("\"{k}\":"))).max();
             let turn = self.enter(who, body.len(), longest, &mut || client.waits(streams));
             // Nobody is there to be told.
             let Some(turn) = turn else { return Ok(()) };
@@ -544,8 +556,13 @@ fn escape(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn has(text: &[u8], part: &[u8]) -> bool {
-    text.windows(part.len()).any(|w| w == part)
+/// Whether a query asks for a stream, and the longest answer that it allows. Only its own fields count, not those in the
+/// texts and tools that it contains. If several limits are given, the largest one counts.
+fn wishes(body: &[u8]) -> (bool, Option<u64>) {
+    let fields = json::fields(body);
+    let streams = fields.iter().any(|(k, v)| *k == b"stream" && *v == b"true");
+    let limits = fields.iter().filter(|(k, _)| LONGEST.iter().any(|l| l.as_bytes() == *k));
+    (streams, limits.filter_map(|(_, v)| std::str::from_utf8(v).ok()?.parse().ok()).max())
 }
 
 /// The last whole number that follows this key.
@@ -569,7 +586,8 @@ fn quiet(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }
 
-/// Whether the other end has closed the connection.
+/// Whether the other end has closed the connection. A client that closes only its writing half looks the same, and loses its
+/// query too: to go on for all who left would keep the model busy with answers that nobody reads.
 fn gone(stream: &TcpStream) -> bool {
     let mut byte = 0u8;
     // SAFETY: the buffer is one valid byte, and the descriptor is open while `stream` lives.
@@ -737,7 +755,7 @@ fn who(stream: &TcpStream) -> Who {
     let (Ok(peer), Ok(own)) = (stream.peer_addr(), stream.local_addr()) else { return unknown() };
     let Some(pid) = ["/proc/net/tcp", "/proc/net/tcp6"].iter().find_map(|table| {
         let text = std::fs::read_to_string(table).ok()?;
-        owner(inode(&text, peer.port(), own.port())?)
+        owner(inode(&text, peer, own)?)
     }) else {
         return unknown();
     };
@@ -770,12 +788,32 @@ fn who(stream: &TcpStream) -> Who {
     Who { pid, project: word(project), submitter: submitter(&get, terminal), run: word(run.unwrap_or_default()) }
 }
 
-/// The number of the socket between these ports, in a table such as /proc/net/tcp.
-fn inode(table: &str, from: u16, to: u16) -> Option<u64> {
-    let port = |address: &str| address.rsplit_once(':').and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
+/// An address in /proc/net/tcp or tcp6: words of 32 bits in the byte order of this computer, then the port. An IPv4 address
+/// may be written as one of IPv6.
+fn address(text: &str) -> Option<(IpAddr, u16)> {
+    let (ip, port) = text.rsplit_once(':')?;
+    let word = |i: usize| Some(u32::from_str_radix(ip.get(8 * i..8 * i + 8)?, 16).ok()?.to_ne_bytes());
+    let ip = match ip.len() {
+        8 => IpAddr::from(word(0)?),
+        32 => {
+            let mut bytes = [0; 16];
+            for (i, part) in bytes.chunks_exact_mut(4).enumerate() {
+                part.copy_from_slice(&word(i)?);
+            }
+            IpAddr::from(bytes)
+        }
+        _ => return None,
+    };
+    Some((ip.to_canonical(), u16::from_str_radix(port, 16).ok()?))
+}
+
+/// The number of the socket between these addresses, in a table such as /proc/net/tcp. The ports alone do not name it: the
+/// connection from the gate to the model may have the same ones.
+fn inode(table: &str, from: SocketAddr, to: SocketAddr) -> Option<u64> {
+    let is = |text: &str, a: SocketAddr| address(text) == Some((a.ip().to_canonical(), a.port()));
     table.lines().skip(1).find_map(|line| {
         let f: Vec<&str> = line.split_whitespace().collect();
-        (port(f.get(1)?) == Some(from) && port(f.get(2)?) == Some(to)).then(|| f.get(9)?.parse().ok()).flatten()
+        (is(f.get(1)?, from) && is(f.get(2)?, to)).then(|| f.get(9)?.parse().ok()).flatten()
     })
 }
 
@@ -853,6 +891,77 @@ mod tests {
         }
         assert_eq!(order, [0, 4, 3, 1, 2]);
         until(|| g.counts() == (0, 0));
+    }
+
+    #[test]
+    fn a_person_with_many_questions_does_not_hold_up_an_agent() {
+        let g = gate(1, 0, "x:1");
+        let (told, got) = channel();
+        let mut end = Some(ask(&g, "human", "", 1, 0, &told));
+        assert_eq!(next(&got), 0);
+        let _agents = [ask(&g, "agent:1", "", 1, 100, &told), ask(&g, "agent:1", "", 1, 101, &told)];
+        let mut order = Vec::new();
+        // The person always has the next question ready.
+        for i in 1..4 {
+            let waiting = ask(&g, "human", "", 1, i, &told);
+            drop(end.take());
+            order.push(next(&got));
+            end = Some(waiting);
+            if order.last() >= Some(&100) {
+                break;
+            }
+        }
+        assert_eq!(order, [1, 100], "people first, but not twice");
+    }
+
+    #[test]
+    fn only_the_fields_of_the_query_itself_count() {
+        let tool = r#"{"max_tokens":4096,"stream" : false,"tools":[{"example":{"max_tokens":16,"stream":true}}],"x":"\"stream\":true"}"#;
+        assert_eq!(wishes(tool.as_bytes()), (false, Some(4096)));
+        assert_eq!(wishes(br#"{"tools":[{"max_tokens":16}]}"#), (false, None), "no limit of its own");
+        assert_eq!(wishes(b"{\"stream\"\n:\ttrue, \"n_predict\": -1}"), (true, None));
+        assert_eq!(wishes(br#"{"max_tokens":5,"max_completion_tokens":7}"#), (false, Some(7)));
+        assert_eq!(wishes(b""), (false, None));
+    }
+
+    #[test]
+    fn a_query_without_a_limit_of_its_own_has_the_context_alone() {
+        // Through HTTP, with one query already there that takes a little.
+        for (body, runs) in [(r#"{"max_tokens":50}"#, 2), (r#"{"tools":[{"max_tokens":50}]}"#, 1)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let g = gate(2, 1000, &listener.local_addr().unwrap().to_string());
+            let first = g.enter(Who::default(), 3, Some(50), &mut || true).unwrap();
+            let request = format!("POST /v1/messages HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let g2 = g.clone();
+            let asks = std::thread::spawn(move || through(&g2, false, &request));
+            until(|| g.counts().0 + g.counts().1 == 2);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(g.counts().0, runs, "{body}");
+            drop(first);
+            let mut model = listener.accept().unwrap().0;
+            read_head(&mut model, &mut || false).unwrap();
+            model.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            assert!(asks.join().unwrap().ends_with("ok"));
+        }
+    }
+
+    #[test]
+    fn who_waits_for_a_stream_hears_something() {
+        for (body, hears) in [(r#"{"stream" : true}"#, true), (r#"{"stream" : false}"#, false)] {
+            let g = gate(1, 0, &model("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").0);
+            let first = g.enter(Who::default(), 1, None, &mut || true).unwrap();
+            let request = format!("POST /v1/messages HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let g2 = g.clone();
+            // The time without a sign of life is 0 here, so one comes in each round.
+            let asks = std::thread::spawn(move || through(&g2, false, &request));
+            until(|| g.counts().1 == 1);
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(first);
+            let got = asks.join().unwrap();
+            assert_eq!(got.contains(": please wait\n\n"), hears, "{got}");
+            assert_eq!(got.contains("text/event-stream"), hears, "{got}");
+            assert!(got.ends_with("ok"), "{got}");
+        }
     }
 
     #[test]
@@ -1077,6 +1186,36 @@ mod tests {
         assert_eq!(w.pid, std::process::id() as i32);
         assert!(!w.project.is_empty() && !w.submitter.is_empty());
         assert_eq!(parent(w.pid), Some(std::os::unix::process::parent_id() as i32));
+    }
+
+    #[test]
+    fn sockets_with_the_same_ports_are_told_apart() {
+        let ne = |ip: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(ip));
+        let line = |from: String, to: String, inode: u32| format!("0: {from}:9C40 {to}:26CB 01 0:0 00:0 0 1000 0 {inode} 1\n");
+        let (here, model) = (ne([127, 0, 0, 1]), ne([192, 168, 1, 20]));
+        let table = "head\n".to_string() + &line(ne([192, 168, 1, 5]), model, 11) + &line(here.clone(), here.clone(), 22);
+        let (from, to): (SocketAddr, SocketAddr) = ("127.0.0.1:40000".parse().unwrap(), "127.0.0.1:9931".parse().unwrap());
+        assert_eq!(inode(&table, from, to), Some(22));
+        assert_eq!(inode(&table, to, from), None);
+        let mapped = |ip: &str| "0".repeat(16) + &ne([0, 0, 255, 255]) + ip;
+        let table = "head\n".to_string() + &line(mapped(&here), mapped(&here), 33);
+        assert_eq!(inode(&table, from, to), Some(33), "IPv4 in a socket of IPv6");
+        assert_eq!(address(&format!("{}{}:0001", "0".repeat(24), ne([0, 0, 0, 1]))), Some(("::1".parse().unwrap(), 1)));
+        assert_eq!((address("7F:1"), address("")), (None, None));
+    }
+
+    #[test]
+    fn a_gate_that_could_not_open_says_so() {
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = taken.local_addr().unwrap().to_string();
+        let g = gate(3, 0, "x:1");
+        g.open(&listen);
+        let lines = g.describe(0.0);
+        assert!(lines.len() == 1 && lines[0].0 == "ai_problem" && lines[0].1.contains(&listen), "{lines:?}");
+        drop(taken);
+        let g = gate(3, 0, "x:1");
+        g.open(&listen);
+        assert_eq!(g.describe(0.0)[0].0, "ai");
     }
 
     #[test]

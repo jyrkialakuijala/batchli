@@ -73,6 +73,7 @@ struct View {
     told: HashMap<u64, Told>,
     /// What the service tells about the AI model, and its queries.
     ai: Option<String>,
+    ai_problem: Option<String>,
     queries: Vec<String>,
     problem: Option<String>,
     now: f64,
@@ -128,6 +129,7 @@ impl View {
     fn read_status(&mut self, reply: &Message) {
         self.told.clear();
         self.ai = reply.get("ai").map(str::to_string);
+        self.ai_problem = reply.get("ai_problem").map(str::to_string);
         self.queries = reply.all("query").map(str::to_string).collect();
         let lines: Vec<&str> = reply.all("run").collect();
         let mut from = 0;
@@ -173,6 +175,7 @@ impl View {
         if status.is_err() {
             self.told.clear();
             self.ai = None;
+            self.ai_problem = None;
             self.queries.clear();
         }
         self.problem = status.and(journal).err();
@@ -471,6 +474,13 @@ impl View {
             line.bar(solid / all.max(1.0), hatched.max(0.0) / all.max(1.0), bar.min(width.saturating_sub(9)), "");
             line.to(line.width + 2);
             line.add(&text, "", width.saturating_sub(line.width));
+            head.push(line.text);
+        }
+        if let Some(problem) = &self.ai_problem {
+            let mut line = Line::new(colours);
+            line.add("AI model", "", width);
+            line.to(9);
+            line.add(problem, RED, width.saturating_sub(9));
             head.push(line.text);
         }
         if let Some(ai) = &self.ai {
@@ -993,6 +1003,8 @@ mod tests {
     fn queries_to_the_ai_model_are_shown() {
         let mut v = view();
         assert!(!all(v.picture(&config(), 100, false, None)).contains("AI"));
+        v.read_status(&Message::new("status").with("ai_problem", "no gate at 127.0.0.1:9931: in use"));
+        assert!(all(v.picture(&config(), 100, false, None)).contains("AI model no gate at 127.0.0.1:9931: in use"));
         let status = Message::new("status").with("ai", "running=1 waiting=1 context=14200 queries=8 context_limit=131072");
         let status = status.with("query", "7 project=/p/one state=running seconds=65 run=review by=agent:1");
         v.read_status(&status.with("query", "8 project=/p/two state=waiting seconds=5 by=human"));

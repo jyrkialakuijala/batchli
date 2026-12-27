@@ -1,3 +1,6 @@
 target/
 __pycache__/
 crates/batchli-view/page/view.wasm
+# the lenses review and its clustering: kept out of future review snapshots
+LensesReview25Batchli.md
+LensesClusters25.md

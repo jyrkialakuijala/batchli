@@ -9,6 +9,7 @@ pub mod gate;
 pub mod guard;
 pub mod job;
 pub mod journal;
+pub mod json;
 pub mod launcher;
 pub mod log;
 pub mod programs;

@@ -5,6 +5,7 @@
 
 use crate::files::{at, disk_size};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -59,24 +60,51 @@ fn set_aside(root: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// Let two folders change their names, in one step.
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (a, b) = (name(a)?, name(b)?);
+    // SAFETY: both names end with 0 and live until the call returns.
+    let result = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Where the next contents of a run's folder are prepared, and where the old ones are for a moment. Not in the trash, which
+/// another thread may empty at any time.
+fn beside(folder: &Path) -> PathBuf {
+    folder.with_file_name(format!(".{}.new", folder.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// Replace the folder by one that has only the kept files. They are in it at every moment, also if this is interrupted.
+fn keep_only(folder: &Path) -> std::io::Result<()> {
+    let new = beside(folder);
+    fs::create_dir(&new)?;
+    for name in KEPT.iter().filter(|n| folder.join(n).exists()) {
+        fs::hard_link(folder.join(name), new.join(name))?;
+    }
+    exchange(&new, folder)
+}
+
 /// Delete the files of a run, except its log and its table of results. Tells whether there were any.
 pub fn delete_run(root: &Path, folder: &Path) -> Result<bool, String> {
-    let entries: Vec<_> = fs::read_dir(folder).into_iter().flatten().flatten().collect();
+    // What an interrupted deletion has left. The folder itself has the kept files in any case.
+    let left = beside(folder);
+    let found = left.exists();
+    discard(root, &left);
+    let entries: Vec<_> = match fs::read_dir(folder) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        entries => at(folder, entries.and_then(Iterator::collect))?,
+    };
     if entries.iter().all(|e| KEPT.iter().any(|k| e.file_name() == *k)) {
-        return Ok(false);
+        return Ok(found);
     }
-    match set_aside(root, folder) {
-        Ok(old) => {
-            at(folder, fs::create_dir_all(folder))?;
-            for name in KEPT.iter().filter(|n| old.join(n).exists()) {
-                at(folder, fs::rename(old.join(name), folder.join(name)))?;
-            }
-        }
+    let exchanged = keep_only(folder).is_ok();
+    // The old contents, or what could be prepared.
+    discard(root, &left);
+    if !exchanged {
         // On a full disk: slower, but it needs no space.
-        Err(_) => {
-            for e in entries.iter().filter(|e| !KEPT.iter().any(|k| e.file_name() == *k)) {
-                at(&e.path(), fs::remove_dir_all(e.path()))?;
-            }
+        for e in entries.iter().filter(|e| !KEPT.iter().any(|k| e.file_name() == *k)) {
+            at(&e.path(), fs::remove_dir_all(e.path()))?;
         }
     }
     Ok(true)
@@ -123,12 +151,16 @@ fn old_files(task: &Task) -> Done {
             }
             if began < task.logs_before {
                 for file in LOGS.map(|n| attempt.join(n)) {
+                    // As long as something is left, `order` stays, so that the next round tries again.
+                    if file.ends_with("order") && (partial.is_dir() || LOGS[..4].iter().any(|n| attempt.join(n).exists())) {
+                        break;
+                    }
                     let size = fs::metadata(&file).map_or(0, |m| std::os::unix::fs::MetadataExt::blocks(&m) * 512);
                     if fs::remove_file(&file).is_ok() {
                         done.size += size;
+                        done.logs += u64::from(file.ends_with("order"));
                     }
                 }
-                done.logs += 1;
                 // These succeed only when nothing is left, such as an output.
                 let _ = fs::remove_dir(attempt.join("output"));
                 let _ = fs::remove_dir(&attempt);
@@ -269,6 +301,67 @@ mod tests {
         assert_eq!(names(&f.0.join("trash")).len(), 1);
         assert!(!delete_run(&f.0, &folder).unwrap(), "nothing left");
         assert!(!delete_run(&f.0, &f.0.join("none")).unwrap());
+    }
+
+    #[test]
+    fn an_interrupted_deletion_loses_nothing_that_is_kept() {
+        for step in ["prepared", "partly prepared", "exchanged"] {
+            let f = Folder::new();
+            let folder = f.0.join("projects/p/x/g1");
+            attempt(&folder.join("item/a1"), 100, false);
+            let kept = ["log", "log.1", "results.tsv"];
+            for name in kept {
+                fs::write(folder.join(name), format!("text of {name}")).unwrap();
+            }
+            if step == "exchanged" {
+                keep_only(&folder).unwrap();
+            } else {
+                fs::create_dir(beside(&folder)).unwrap();
+                for name in &kept[..if step == "prepared" { 3 } else { 1 }] {
+                    fs::hard_link(folder.join(name), beside(&folder).join(name)).unwrap();
+                }
+            }
+            let good = || kept.iter().all(|n| fs::read_to_string(folder.join(n)).is_ok_and(|t| t == format!("text of {n}")));
+            assert!(good(), "{step}");
+            assert!(delete_run(&f.0, &folder).unwrap(), "{step}");
+            fs::remove_dir_all(f.0.join("trash")).unwrap();
+            assert!(good() && names(&folder) == kept && names(folder.parent().unwrap()) == ["g1"], "{step}");
+        }
+    }
+
+    /// Take away or give back the right to change a folder. Root may always, so these tests need another user.
+    fn allow(folder: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_clean() {
+        let f = Folder::new();
+        let folder = f.0.join("g1");
+        attempt(&folder.join("item/a1"), 100, false);
+        allow(&folder, 0o300);
+        let result = delete_run(&f.0, &folder);
+        allow(&folder, 0o700);
+        assert!(result.unwrap_err().contains("g1"));
+        assert!(folder.join("item/a1/output/f").exists());
+    }
+
+    #[test]
+    fn what_could_not_be_deleted_is_tried_again() {
+        let f = Folder::new();
+        let a = f.0.join("bad/a1");
+        attempt(&a, 100, true);
+        fs::create_dir(a.join("output.partial/deep")).unwrap();
+        fs::write(a.join("output.partial/deep/f"), "x").unwrap();
+        allow(&a.join("output.partial/deep"), 0o500);
+        let done = old_files(&task(&f.0, 150.0, 150.0));
+        allow(&a.join("output.partial/deep"), 0o700);
+        assert_eq!((done.failed_outputs, done.logs), (0, 0));
+        assert!(a.join("order").exists());
+        let done = old_files(&task(&f.0, 150.0, 150.0));
+        assert_eq!((done.failed_outputs, done.logs), (1, 1));
+        assert!(!f.0.join("bad").exists());
     }
 
     #[test]

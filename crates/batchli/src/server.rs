@@ -15,7 +15,7 @@ use batchli_core::message::Message;
 use batchli_core::schedule::Config;
 use batchli_core::state::State;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -25,7 +25,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The largest request: a million items of moderate length.
-const MAX_REQUEST: u64 = 1 << 28;
+pub const MAX_REQUEST: u64 = 1 << 28;
+/// Seconds that a client may be silent in the middle of a request.
+const SILENCE: u64 = 30;
 const SLICE: &str = "batchli.slice";
 /// Seconds between copies of the journal.
 const COPY_PAUSE: f64 = 3600.0;
@@ -54,18 +56,40 @@ pub fn socket() -> Result<PathBuf, String> {
     Ok(base.join("batchli.sock"))
 }
 
+/// Why there is no message, what to do about it, and how many bytes came.
+#[derive(Debug)]
+struct Unread {
+    problem: String,
+    hint: &'static str,
+    size: usize,
+}
+
 /// Read one request or reply: lines up to an empty line.
 pub fn receive(stream: impl Read) -> Result<Message, String> {
-    let mut reader = BufReader::new(stream.take(MAX_REQUEST));
+    receive_at_most(stream, MAX_REQUEST).map_err(|e| e.problem)
+}
+
+fn receive_at_most(stream: impl Read, limit: u64) -> Result<Message, Unread> {
+    let versions = "The client and the service may have different versions";
+    let mut reader = BufReader::new(stream.take(limit));
     let mut text = String::new();
     loop {
         let start = text.len();
-        let n = reader.read_line(&mut text).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("the message is not complete".into());
-        }
-        if &text[start..] == "\n" {
-            return Message::decode(&text);
+        let read = reader.read_line(&mut text);
+        let size = text.len();
+        let unread = |problem: String, hint| Err(Unread { problem, hint, size });
+        match read {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return unread(format!("the rest of the message did not come within {SILENCE} s"), "Try again. The computer may be overloaded");
+            }
+            // The limit may also cut a character in two.
+            _ if reader.get_ref().limit() == 0 && !text.ends_with("\n\n") && reader.buffer().is_empty() => {
+                return unread(format!("the message is larger than {limit} bytes"), "Give fewer or shorter items, or the names of files that contain them");
+            }
+            Err(e) => return unread(e.to_string(), versions),
+            Ok(0) => return unread("the message is not complete".into(), versions),
+            Ok(_) if &text[start..] == "\n" => return Message::decode(&text).or_else(|e| unread(e, versions)),
+            Ok(_) => {}
         }
     }
 }
@@ -83,10 +107,16 @@ enum Wake {
 
 fn serve(stream: UnixStream, requests: Sender<Wake>) {
     // A client that is silent or does not read must not hold a thread for ever.
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(SILENCE)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let answer = match receive(&stream) {
-        Err(e) => error("bad_request", e, "The client and the service may have different versions"),
+    let answer = match receive_at_most(&stream, MAX_REQUEST) {
+        Err(e) => {
+            // Who connects and says nothing only wanted to know whether somebody is there.
+            if e.size > 0 {
+                tell(Level::Warning, &format!("a bad request of {} bytes: {}", e.size, e.problem));
+            }
+            error("bad_request", e.problem, e.hint)
+        }
         Ok(message) => {
             let (reply, answer) = channel();
             if requests.send(Wake::Request(Request { message, reply })).is_err() {
@@ -185,6 +215,17 @@ pub fn main() -> i32 {
     }
 }
 
+/// What to tell about the copy of the journal: a problem once, not every hour, and also its end.
+fn news_of_copy(before: &str, problem: &str) -> Option<(Level, String)> {
+    if problem == before {
+        None
+    } else if problem.is_empty() {
+        Some((Level::Warning, "the journal is copied again".into()))
+    } else {
+        Some((Level::Error, format!("no new copy of the journal: {problem}")))
+    }
+}
+
 fn run() -> Result<(), String> {
     let (root, socket) = (root()?, socket()?);
     at(&root, fs::create_dir_all(&root))?;
@@ -247,12 +288,13 @@ fn run() -> Result<(), String> {
             std::thread::spawn(move || {
                 let problem = journal::back_up(&path).err().unwrap_or_default();
                 let mut before = before.lock().unwrap_or_else(|e| e.into_inner());
-                // Told once, not every hour. The service goes on, but its next start may fail.
-                if !problem.is_empty() && *before != problem {
-                    let text = format!("no new copy of the journal: {problem}");
-                    tell(Level::Error, &text);
-                    let words = ["--app-name=Batchli", "--urgency=critical", "Batchli's journal has a problem", &text];
-                    let _ = call_within(10, "notify-send", &words);
+                if let Some((level, text)) = news_of_copy(&before, &problem) {
+                    tell(level, &text);
+                    // The service goes on, but its next start may fail.
+                    if !problem.is_empty() {
+                        let words = ["--app-name=Batchli", "--urgency=critical", "Batchli's journal has a problem", &text];
+                        let _ = call_within(10, "notify-send", &words);
+                    }
                 }
                 *before = problem;
             });
@@ -312,12 +354,43 @@ mod tests {
     }
 
     #[test]
+    fn a_message_that_is_too_large_or_too_slow_is_told_as_such() {
+        let text = Message::new("run").with("item", "x".repeat(100)).encode();
+        assert!(receive_at_most(text.as_bytes(), text.len() as u64).is_ok());
+        for limit in [1, 50, text.len() as u64 - 1] {
+            let e = receive_at_most(text.as_bytes(), limit).unwrap_err();
+            assert!(e.problem.contains(&format!("larger than {limit} bytes")) && !e.hint.contains("versions"), "{e:?}");
+        }
+        let (client, server) = UnixStream::pair().unwrap();
+        server.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        (&client).write_all(b"run\na=").unwrap();
+        let e = receive_at_most(&server, 1000).unwrap_err();
+        assert!(e.problem.contains("did not come") && !e.hint.contains("versions"), "{e:?}");
+        assert!(receive_at_most(&b"run\n"[..], 1000).unwrap_err().hint.contains("versions"));
+    }
+
+    #[test]
+    fn a_problem_with_the_copy_is_told_once_and_so_is_its_end() {
+        let mut before = "";
+        let mut told = Vec::new();
+        for problem in ["", "full", "full", "gone", "", ""] {
+            told.extend(news_of_copy(before, problem).map(|(_, text)| text));
+            before = problem;
+        }
+        assert_eq!(told, ["no new copy of the journal: full", "no new copy of the journal: gone", "the journal is copied again"]);
+    }
+
+    #[test]
     fn a_folder_has_one_service() {
         let f = Folder::new();
         let first = lock(&f.0).unwrap();
         assert!(lock(&f.0).is_err());
         drop(first);
-        assert!(lock(&f.0).is_ok());
+        // A process that another test starts at this moment has the lock too, until it runs its program.
+        assert!((0..200).any(|_| lock(&f.0).is_ok() || {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }));
     }
 
     #[test]

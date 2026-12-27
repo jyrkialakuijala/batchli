@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Tests of the judges and helpers of the benches. Asks no model, and starts no service:   bench/test"""
+import contextlib
+import io
+import itertools
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
+sys.path[:0] = [HERE, HERE + "/client-docs", HERE + "/debugging"]
+import ask  # noqa: E402
+import play  # noqa: E402
+import replies  # noqa: E402
+import score  # noqa: E402
+
+
+def recorded(folder):
+    for name in sorted(os.listdir(HERE + folder)):
+        for line in open(HERE + folder + "/" + name):
+            yield name, json.loads(line)
+
+
+class Replies(unittest.TestCase):
+    def test_braces_in_prose(self):
+        text = 'In {braces} or {"x": 1}: {"a": "1", "b": "{2}", "c": "more"} and {so on}'
+        self.assertEqual(replies.find_object(text, ["a", "b"]), {"a": "1", "b": "{2}"})
+        self.assertEqual(replies.find_object('{"a": "ls"}', ["a", "b"], some=True), {"a": "ls", "b": ""})
+        for bad in ("", "{", '{"a": "1"}', '{"a": "1", "b": 2}'):
+            self.assertRaises(RuntimeError, replies.find_object, bad, ["a", "b"])
+
+    def test_claude(self):
+        done = lambda out, code=0, err="": subprocess.CompletedProcess([], code, out, err)
+        good = json.dumps({"structured_output": {"a": "1", "invented": "2"}, "total_cost_usd": 3})
+        self.assertEqual(replies.claude_reply(done(good), ["a"])[0], {"a": "1"})
+        with self.assertRaisesRegex(RuntimeError, "unknown option --safe-mode"):
+            replies.claude_reply(done("", 1, "unknown option --safe-mode"), ["a"])
+        with self.assertRaisesRegex(RuntimeError, "not logged in"):
+            replies.claude_reply(done('{"result": "not logged in"}', 1), ["a"])
+        self.assertRaises(RuntimeError, replies.claude_reply, done('{"structured_output": {}}'), ["a"])
+
+
+class Ask(unittest.TestCase):
+    def run_it(self, out, doc, *more):
+        """The model and sample of each question that is asked."""
+        with tempfile.NamedTemporaryFile("w", suffix=".md") as f:
+            f.write(doc)
+            f.flush()
+            seen = []
+
+            def answer(model, sample, *_):
+                seen.append((model, sample))
+                return {"model": model, "sample": sample, "answers": {}, "cost": 0}
+            with mock.patch.object(ask, "ask", answer), mock.patch.object(sys, "argv", ["ask.py", out, "--doc", f.name, *more]):
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as end:
+                    ask.main()
+            return sorted(seen), end.exception.code
+
+    def test_answers_about_another_text_are_not_reused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = folder + "/out.jsonl"
+            some = ("--models", "opus,opus", "--samples", "2")
+            self.assertEqual(self.run_it(out, "one", *some), ([("opus", 0), ("opus", 1)], False))
+            self.assertEqual(self.run_it(out, "one", *some), ([], False))
+            seen, problem = self.run_it(out, "two", *some)
+            self.assertTrue(seen == [] and "another documentation" in problem, problem)
+            self.assertEqual({r["asked"]["doc"] for r in map(json.loads, open(out))}, {ask.asked("one", {})["doc"]})
+
+
+class Score(unittest.TestCase):
+    def test_an_option_after_the_program_is_not_ours(self):
+        for text, verdict in (
+                ("batchli run --mem 20G ./generate --seed {} :::: seeds.txt", "right"),
+                ("batchli run --name x --mem 20G -- ./generate --seed {} :::: seeds.txt", "right"),
+                ("batchli run ./generate --seed {} --mem 20G :::: seeds.txt", "silent"),
+                ("batchli run --memory 20G ./generate --seed {} :::: seeds.txt", "error")):
+            self.assertEqual(score.judge("memory", text), verdict, text)
+        self.assertEqual(score.judge("replace_program", "batchli update sweep7 -- ./generate"), "error")
+
+    def test_counts_are_compared_whole(self):
+        for task, run, right in (("wait_some", "sweep7", "50"), ("h_wait", "frames", "100")):
+            limit = "10m" if task == "wait_some" else "5m"
+            for count in ("50", "100", "500", "501", "1000", "1010"):
+                for text in ("batchli wait %s --count %s --timeout %s", "batchli wait %s --timeout %s --count %s"):
+                    words = (run, count, limit) if text.endswith("--timeout %s") else (run, limit, count)
+                    self.assertEqual(score.judge(task, text % words) == "right", count == right, text % words)
+
+
+class Play(unittest.TestCase):
+    def test_every_count_belongs_to_its_cause(self):
+        before = "21 items failed for three root causes: %d have no `density` (KeyError), %d have `volume` 0.0 (ZeroDivisionError), and " \
+                 "%d have a volume of 1e-06, so the speed is 740,000 and not physical."
+        after = "Three causes: KeyError: 'density' (%d items), ZeroDivisionError: division by zero (%d items), AssertionError: speed " \
+                "740000 is not physical (%d items). In total 21 failures."
+        for text in (before, after):
+            for counts in itertools.permutations((13, 5, 3)):
+                self.assertEqual(play.judge("simulate", text % counts), counts == (13, 5, 3), text % counts)
+        self.assertFalse(play.judge("simulate", "Three root causes: 13 density, 4 zero volume, 5 not physical"))
+        self.assertTrue(play.judge("simulate", "Thirteen lack the density, five have zero volume, three an unphysical speed"))
+
+    def test_exactly_these_items(self):
+        self.assertTrue(play.judge("trace", "b121,\nb013\nand b077, b058"))
+        for wrong in ("b013, b058, b077", "b013, b058, b077, b121, b001", "b012, b059, b078, b120", ""):
+            self.assertFalse(play.judge("trace", wrong), wrong)
+
+    def test_words_that_stand_for_nothing(self):
+        looked = [{"command": "ls", "output": ""}]
+        for text in ("", "empty", "(None)", "n/a", "Empty; this is a placeholder for the first step."):
+            self.assertFalse(play.is_answer(text, looked), text)
+        good = "m4.obj has 0 faces, so a unit cube is used as a placeholder."
+        self.assertTrue(play.is_answer(good, looked))
+        self.assertFalse(play.is_answer(good, []), "a guess before any look")
+
+    def test_a_reply_without_an_answer_is_not_a_wrong_diagnosis(self):
+        world = mock.Mock(shell=lambda command: "text")
+        nothing = {"command": "", "answer": "Empty; this is a placeholder for the first step."}
+        look, good = {"command": "ls", "answer": "empty"}, {"command": "", "answer": "ARCHIVE_TOKEN is not set"}
+        for said, right, valid in (([nothing] * 3, False, False), ([nothing, look, good], True, True), ([look] * 12, False, True)):
+            with mock.patch.object(play, "reply", side_effect=[(r, 0) for r in said]):
+                row = play.play(world, "m", "upload", False, 0)
+            self.assertEqual((row["right"], row["valid"]), (right, valid))
+
+    def test_recorded_right_answers_stay_right(self):
+        count = 0
+        for name, row in recorded("/debugging/results"):
+            if row["right"]:
+                count += 1
+                self.assertTrue(play.is_answer(row["answer"], row["steps"]) and play.judge(row["game"], row["answer"]), (name, row["answer"]))
+        self.assertGreater(count, 100)
+
+
+if __name__ == "__main__":
+    unittest.main(warnings="ignore")
