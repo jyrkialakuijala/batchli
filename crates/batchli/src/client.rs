@@ -11,7 +11,7 @@ use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The documentation for agents is the help text, so the two cannot differ.
 const HELP: &str = include_str!("../../../CLIENT.md");
@@ -29,6 +29,10 @@ const FAILED: i32 = 1;
 const USAGE: i32 = 2;
 /// As `timeout` does.
 const TIME_LIMIT: i32 = 124;
+/// `wait` lost the service, so it does not know how the run is doing. As EX_UNAVAILABLE in sysexits.h.
+const UNREACHABLE: i32 = 69;
+/// How long `wait` tries to reach the service again, in seconds. A restart takes less.
+const PATIENCE: f64 = 60.0;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupt(_: libc::c_int) {
@@ -110,18 +114,98 @@ fn caller() -> Result<Caller, String> {
     })
 }
 
+/// Why there is no reply.
+#[derive(Debug, PartialEq)]
+enum Failure {
+    /// The service is away or went away, perhaps only for a restart.
+    Lost(String),
+    /// Another attempt would end in the same way.
+    Final(String),
+}
+
 fn ask(m: &Message) -> Result<Message, String> {
-    let path = socket()?;
+    exchange(m).map_err(|e| match e {
+        Failure::Lost(problem) | Failure::Final(problem) => problem,
+    })
+}
+
+fn exchange(m: &Message) -> Result<Message, Failure> {
+    let path = socket().map_err(Failure::Final)?;
     let mut stream = UnixStream::connect(&path).map_err(|e| {
-        format!("the service does not answer ({e}). Nothing was started. See: systemctl --user status batchlid")
+        Failure::Lost(format!("the service does not answer ({e}). Nothing was started. See: systemctl --user status batchlid"))
     })?;
     let text = m.encode();
     if text.len() as u64 > MAX_REQUEST {
         let size = text.len();
-        return Err(format!("this request has {size} bytes, and the service takes at most {MAX_REQUEST}. Nothing was started. Give fewer or shorter items"));
+        return Err(Failure::Final(format!(
+            "this request has {size} bytes, and the service takes at most {MAX_REQUEST}. Nothing was started. Give fewer or shorter items"
+        )));
     }
-    stream.write_all(text.as_bytes()).map_err(|e| format!("the service closed the connection: {e}"))?;
-    receive(&stream).map_err(|e| format!("the service ended the connection: {e}. See: batchli status"))
+    stream.write_all(text.as_bytes()).map_err(|e| Failure::Lost(format!("the service closed the connection: {e}")))?;
+    receive(&stream).map_err(|e| Failure::Lost(format!("the service ended the connection: {e}. See: batchli status")))
+}
+
+/// What `wait` needs from the outside, so that tests can play a restart.
+trait Outside {
+    fn exchange(&mut self, m: &Message) -> Result<Message, Failure>;
+    /// Seconds since some moment. Never goes back.
+    fn now(&self) -> f64;
+    fn sleep(&mut self, seconds: f64);
+}
+
+struct Real(Instant);
+
+impl Outside for Real {
+    fn exchange(&mut self, m: &Message) -> Result<Message, Failure> {
+        exchange(m)
+    }
+    fn now(&self) -> f64 {
+        self.0.elapsed().as_secs_f64()
+    }
+    fn sleep(&mut self, seconds: f64) {
+        std::thread::sleep(Duration::from_secs_f64(seconds));
+    }
+}
+
+/// Ask, and ask again while the service is away, for at most `PATIENCE` and not after the deadline. Only for requests that
+/// change nothing. The request is made anew each time, because less of its time is left.
+fn ask_patiently(outside: &mut dyn Outside, deadline: Option<f64>, request: &dyn Fn(f64) -> Message) -> Result<Message, Failure> {
+    let mut lost_at = None;
+    loop {
+        let start = outside.now();
+        let problem = match outside.exchange(&request(start)) {
+            Err(Failure::Lost(problem)) => problem,
+            other => return other,
+        };
+        let now = outside.now();
+        // A connection that has lasted for long was a good one, and its end begins a new outage.
+        let since = lost_at.filter(|_| now - start < PATIENCE).unwrap_or(now);
+        lost_at = Some(since);
+        let left = deadline.unwrap_or(f64::INFINITY).min(since + PATIENCE) - now;
+        if left <= 0.0 {
+            return Err(Failure::Lost(problem));
+        }
+        outside.sleep(left.min(0.5));
+    }
+}
+
+/// `named` says which run by its name. A restart of the service does not end the wait, nor its time limit.
+fn wait(outside: &mut dyn Outside, named: &Message, count: Option<u64>, timeout: Option<f64>) -> Result<Message, Failure> {
+    let deadline = timeout.map(|t| outside.now() + t);
+    let of = |verb: &str| Message { verb: verb.into(), fields: named.fields.clone() };
+    // After a restart the name may belong to a newer version, so the number of the run is needed from the start.
+    let found = ask_patiently(outside, deadline, &|_| of("find"))?;
+    // An older service, not restarted since an update, does not know this request. Then the name has to do.
+    if found.verb == "error" && found.get("error") != Some("bad_request") {
+        return Ok(found);
+    }
+    ask_patiently(outside, deadline, &|now| {
+        let mut m = of("wait");
+        m.push_some("run", found.get("run"));
+        m.push_some("count", count);
+        m.push_some("timeout", deadline.map(|d| (d - now).max(0.0)));
+        m
+    })
 }
 
 /// Print a reply. Its lines are for agents and people alike.
@@ -188,12 +272,19 @@ fn carry_out(command: Command) -> Result<i32, String> {
             return logs(&ask(&m)?);
         }
         Command::Wait { name, count, timeout } => {
-            let mut m = named("wait", &name)?;
-            m.push_some("count", count);
-            m.push_some("timeout", timeout);
-            let reply = ask(&m)?;
-            show(&reply);
-            return Ok(wait_code(&reply));
+            return match wait(&mut Real(Instant::now()), &named("wait", &name)?, count, timeout) {
+                Ok(reply) => {
+                    show(&reply);
+                    Ok(wait_code(&reply))
+                }
+                Err(Failure::Final(problem)) => Err(problem),
+                Err(Failure::Lost(problem)) => {
+                    let problem = format!("the state of {name} is unknown, because the service stayed away. {problem}");
+                    let hint = format!("Work that was running goes on. When the service is back: batchli wait {name}");
+                    eprintln!("problem={}\nhint={}", printable(&problem, false), printable(&hint, false));
+                    Ok(UNREACHABLE)
+                }
+            };
         }
         Command::Status => Message::new("status"),
         Command::Results { name } => named("results", &name)?,
@@ -576,6 +667,83 @@ mod tests {
         assert_eq!(usual, [("PATH".to_string(), "/x".to_string())]);
         assert_eq!(secrets, [("SECRET".to_string(), "s".to_string()), ("A".into(), "b=c".into())]);
         assert!(environment(&["NONE".into()], &get).is_err());
+    }
+
+    /// A service that is away at the given times, and a run that ends at `ends`.
+    struct Played {
+        now: f64,
+        away: Vec<(f64, f64)>,
+        ends: f64,
+        old: bool,
+        asked: Vec<Message>,
+    }
+
+    impl Outside for Played {
+        fn exchange(&mut self, m: &Message) -> Result<Message, Failure> {
+            if self.away.iter().any(|(from, to)| (*from..*to).contains(&self.now)) {
+                return Err(Failure::Lost("away".into()));
+            }
+            self.asked.push(m.clone());
+            if m.verb == "find" {
+                let unknown = Message::new("error").with("error", "bad_request");
+                return Ok(if self.old { unknown } else { Message::new("found").with("run", 7) });
+            }
+            let late = m.parse::<f64>("timeout").unwrap().map_or(f64::INFINITY, |t| self.now + t);
+            let answer = late.min(self.ends).max(self.now);
+            // The connection breaks when the service goes away.
+            if let Some((from, _)) = self.away.iter().find(|(from, _)| (self.now..answer).contains(from)) {
+                self.now = *from;
+                return Err(Failure::Lost("ended".into()));
+            }
+            self.now = answer;
+            let m = Message::new("results");
+            Ok(if answer < self.ends { m.with("time_limit_reached", 1) } else { m.with("state", "done") })
+        }
+        fn now(&self) -> f64 {
+            self.now
+        }
+        fn sleep(&mut self, seconds: f64) {
+            self.now += seconds;
+        }
+    }
+
+    fn played(away: &[(f64, f64)], ends: f64, timeout: Option<f64>) -> (Played, Result<i32, Failure>) {
+        let mut p = Played { now: 0.0, away: away.to_vec(), ends, old: false, asked: Vec::new() };
+        let code = wait(&mut p, &Message::new("wait").with("name", "x"), Some(3), timeout).map(|m| wait_code(&m));
+        (p, code)
+    }
+
+    #[test]
+    fn wait_goes_on_after_a_restart() {
+        let (p, code) = played(&[(100.0, 103.0)], 500.0, None);
+        assert_eq!((code, p.now), (Ok(0), 500.0));
+        let waits: Vec<_> = p.asked.iter().filter(|m| m.verb == "wait").collect();
+        assert_eq!(waits.len(), 2);
+        assert!(waits.iter().all(|m| m.get("run") == Some("7") && m.get("count") == Some("3") && m.get("name") == Some("x")));
+        // Also when it is away at the start, and each time it goes away again.
+        let (p, code) = played(&[(0.0, 50.0), (200.0, 250.0), (400.0, 450.0)], 500.0, None);
+        assert_eq!((code, p.now), (Ok(0), 500.0));
+    }
+
+    #[test]
+    fn the_time_limit_of_wait_includes_restarts() {
+        let (p, code) = played(&[(100.0, 103.0)], 500.0, Some(200.0));
+        assert_eq!((code, p.now), (Ok(TIME_LIMIT), 200.0));
+        let (p, code) = played(&[(100.0, 1000.0)], 500.0, Some(110.0));
+        assert_eq!((code, p.now), (Err(Failure::Lost("away".into())), 110.0));
+    }
+
+    #[test]
+    fn wait_gives_up_when_the_service_stays_away() {
+        let (p, code) = played(&[(100.0, 1000.0)], 500.0, None);
+        assert_eq!((code, p.now), (Err(Failure::Lost("away".into())), 100.0 + PATIENCE));
+    }
+
+    #[test]
+    fn wait_works_with_a_service_from_before_the_update() {
+        let mut p = Played { now: 0.0, away: Vec::new(), ends: 5.0, old: true, asked: Vec::new() };
+        assert_eq!(wait(&mut p, &Message::new("wait").with("name", "x"), None, None).unwrap().get("state"), Some("done"));
+        assert_eq!(p.asked[1].get("run"), None);
     }
 
     #[test]

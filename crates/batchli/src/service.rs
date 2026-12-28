@@ -1023,6 +1023,8 @@ impl<L: Launcher> Service<L> {
         }
         match m.verb.as_str() {
             "results" => Ok(Answer::Now(self.results(run, now))),
+            // `wait` keeps to this version, also when it has to ask again after a restart.
+            "find" => Ok(Answer::Now(Message::new("found").with("run", run))),
             "wait" => {
                 let count = m.parse("count").map_err(bad)?;
                 let timeout: Option<f64> = m.parse("timeout").map_err(bad)?;
@@ -2646,6 +2648,7 @@ mod tests {
                 Answer::Now(m) => panic!("{m:?}"),
             }
         };
+        let found = b.verb("find", "x", "agent:1");
         let (all, one, short) = (wait(&mut b, None, None), wait(&mut b, Some(1), None), wait(&mut b, Some(3), Some(5.0)));
         b.tick();
         assert!([&all, &one, &short].iter().all(|w| b.service.waited(w, b.now).is_none()));
@@ -2658,6 +2661,11 @@ mod tests {
         let m = b.service.waited(&all, b.now).unwrap();
         has(&m, "state", "done");
         assert_eq!(m.get("time_limit_reached"), None);
+        // The number still means the first version when the name has gone to a newer one.
+        b.verb("rerun", "x", "agent:1");
+        let old = request("wait", "agent:1").with("name", "x").with("run", found.get("run").unwrap());
+        let Answer::Later(w) = b.service.handle(&old, b.now) else { panic!("no waiter") };
+        has(&b.service.waited(&w, b.now).unwrap(), "generation", "1");
     }
 
     #[test]

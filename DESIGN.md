@@ -896,7 +896,9 @@ for honest clients, not proof. After a human kill, `wait` returns `by=human` and
 submit the work again. `resume`, or submitting the same work again, is refused after a human `stop` or `kill`, until a
 human allows it. `move` and `share` are meant for humans; every intervention is logged and shown.
 
-**For agents.** `wait` has a time limit, because their tool calls do; at the limit it returns a partial digest. The
+**For agents.** `wait` has a time limit, because their tool calls do; at the limit it returns a partial digest. When the
+service restarts, `wait` connects again and keeps its run and its time limit. After 60 s without the service it ends with
+the exit code 69, which means that the state of the run is unknown, not that it failed. The
 digest is short: it groups failures by cause, with one example and one log path for each group. It ends with `next=`,
 one safe next step. News that concerns the agent, such as a failed trial or a killed command, appears once as `notice=`
 in its next reply, because there is no other way to reach it. The commands agents use often, such as `wait` and

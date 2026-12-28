@@ -59,6 +59,8 @@ What you cannot guess:
 - **An item may run twice.** Write only to `$BATCHLI_OUTPUT_DIR`, never to a shared file. A single command is not repeated
   unless you give `--retries N`.
 - **Your call may end; the work goes on.** The same command again attaches to the running work, it does not start a copy.
+- **`wait` tells by its exit code**: 0 done, 1 failed or stopped, 124 its time limit passed, 69 the service stayed away for
+  60 s, so nothing is known about the work, which goes on. It survives a restart of the service.
 - **Items run in random order**, so early results are a fair sample. Stop early when the answer is clear.
 - **Only the usual variables are passed on**, such as `PATH`. For others: `--env NAME`, or `--env NAME=VALUE`. Their
   values are deleted when the work ends, so `retry` and `rerun` need `--env NAME` again. Keep keys out of the command.

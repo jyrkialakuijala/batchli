@@ -123,6 +123,12 @@ def no_work_from_inside_a_job():
         assert done.stderr.startswith("problem=a program that runs under Batchli cannot start or wait"), done.stderr
 
 
+def wait_without_a_service():
+    """It is not told as a failure of the work."""
+    done = batchli("wait", "x", "--timeout", "1", env={"BATCHLI_SOCKET": ROOT + "/none"}, code=69)
+    assert "the state of x is unknown" in done.stderr, done.stderr
+
+
 def ctrl_c():
     """Ctrl-C stops the version that is followed, although a newer one has the same name."""
     main, side = pty.openpty()
@@ -274,7 +280,7 @@ def main():
     try:
         process = service()
         parts = [items_and_results, single_command, memory_cap, raised_cap, time_limit, children_end_with_their_job, stop_and_kill, environment,
-                 no_work_from_inside_a_job, ctrl_c,
+                 no_work_from_inside_a_job, wait_without_a_service, ctrl_c,
                  long_log, delete, quiet_system_journal, ai_gate]
         chosen = sys.argv[1:]
         parts = [p for p in parts if not chosen or p.__name__ in chosen]
@@ -288,7 +294,10 @@ def main():
             return
         # The service is killed while jobs run: they go on, and nothing is counted twice or lost.
         batchli("run", "--name", "survive", "sleep 2; echo {}", ":::", *map(str, range(6)))
+        waiting = subprocess.Popen([TOOLS + "/batchli", "wait", "survive", "--timeout", "40"], env=ENV, cwd=ROOT,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         time.sleep(0.7)
+        cut = waiting.poll() is None
         process.kill()
         process.wait()
         time.sleep(0.5)
@@ -302,6 +311,10 @@ def main():
         good = "data: end" in query()
         failed += not good
         print("ok     " if good else "FAILED ", "the_gate_opens_again")
+        out, err = waiting.communicate(timeout=60)
+        good = cut and waiting.returncode == 0 and "state=done" in out
+        failed += not good
+        print("ok     " if good else "FAILED ", "wait_survives_a_restart", "" if good else (cut, waiting.returncode, out, err))
         got = batchli("wait", "survive", "--timeout", "40").fields
         rows = [line.split("\t") for line in open(got["rows"])][1:]
         good = got["done"] == "6" and all(row[3] == "1" for row in rows)
